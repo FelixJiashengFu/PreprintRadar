@@ -14,14 +14,14 @@
         <img src="icon.svg" alt="">
         <div><b>预印本雷达</b><small>苟日新，日日新</small></div>
       </div>
-      <nav id="nav"></nav>
+      <nav id="nav" aria-label="主导航"></nav>
       <div class="side-foot" id="side-foot"></div>
     </aside>
     <main id="main"></main>
   </div>
-  <div id="selbar" class="selbar" hidden></div>
+  <div id="selbar" class="selbar" role="region" aria-label="已选文献与导出" hidden></div>
   <div id="jobs" class="jobs"></div>
-  <div id="toasts" class="toasts"></div>
+  <div id="toasts" class="toasts" role="status"></div>
   <div id="modal" class="modal" hidden></div>
   <script type="module" src="app.js"></script>
 </body>

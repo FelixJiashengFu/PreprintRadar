@@ -1,5 +1,7 @@
 // 预印本雷达 — UI. Talks to the local server (src/server.ts); no build step.
 // deno-lint-ignore-file no-window no-window-prefix -- browser code: `window` is right here
+import { citationText, filterSaved, latestRevision, mergeSearch, publicLink } from "./library.js";
+import { mountTopicTransfer } from "./topic-transfer.js";
 
 // ---------------------------------------------------------------- helpers
 
@@ -100,7 +102,6 @@ function fmtIn(ts) {
   if (h < 48) return m % 60 ? `${h} 小时 ${m % 60} 分钟后` : `${h} 小时后`;
   return `${Math.round(h / 24)} 天后`;
 }
-const UNIT = { minutes: "分钟", hours: "小时", days: "天" };
 const scheduleText = (s) =>
   !s.scheduleEnabled
     ? "已暂停"
@@ -132,9 +133,9 @@ function ensureSourceStyles() {
 /** Toggleable chips for choosing preprint servers, one row per discipline; `id` names the container. */
 function sourceChips(id, selected) {
   const chip = (s) =>
-    `<span class="chip src-chip${selected.includes(s.id) ? " on" : ""}" data-src="${s.id}" title="${esc(s.field)}${
+    `<button type="button" class="chip src-chip${selected.includes(s.id) ? " on" : ""}" data-src="${s.id}" aria-pressed="${selected.includes(s.id)}" title="${esc(s.field)}${
       s.pdf === "browser" ? "（PDF 需在浏览器中下载）" : ""
-    }">${esc(s.name)}</span>`;
+    }">${esc(s.name)}</button>`;
   const rows = sourceGroups()
     .map(([g, label]) => [g, label, sources().filter((s) => (s.group ?? "multi") === g)])
     .filter(([, , list]) => list.length)
@@ -143,27 +144,32 @@ function sourceChips(id, selected) {
         list.map(chip).join("")
       }</div></div>`
     );
-  return `<div class="src-groups" id="${id}">${rows.join("")}<div class="chips src-presets"><span class="chip ghost-chip" data-src-preset="default" title="arXiv、ChemRxiv、bioRxiv 等常用来源">常用</span><span class="chip ghost-chip" data-src-preset="all">全部</span><span class="chip ghost-chip" data-src-preset="none">清空</span></div></div>`;
+  return `<div class="src-groups" id="${id}">${rows.join("")}<div class="chips src-presets"><button type="button" class="chip ghost-chip" data-src-preset="default" title="arXiv、ChemRxiv、bioRxiv 等常用来源">常用</button><button type="button" class="chip ghost-chip" data-src-preset="all">全部</button><button type="button" class="chip ghost-chip" data-src-preset="none">清空</button></div></div>`;
+}
+
+function toggleChip(chip, active) {
+  chip.classList.toggle("on", active);
+  chip.setAttribute("aria-pressed", String(active));
 }
 
 function chipClick(e) {
   const chip = e.target.closest("[data-src]");
   if (chip) {
-    chip.classList.toggle("on");
+    toggleChip(chip, !chip.classList.contains("on"));
     return true;
   }
   const group = e.target.closest("[data-src-group]");
   if (group) {
     const chips = $$("[data-src]", group.parentElement);
     const on = !chips.every((c) => c.classList.contains("on"));
-    for (const c of chips) c.classList.toggle("on", on);
+    for (const c of chips) toggleChip(c, on);
     return true;
   }
   const preset = e.target.closest("[data-src-preset]");
   if (!preset) return false;
   const p = preset.dataset.srcPreset;
   const want = p === "all" ? sources().map((s) => s.id) : p === "none" ? [] : defaultSources();
-  for (const c of $$("[data-src]", preset.closest(".src-groups") ?? preset.parentElement)) c.classList.toggle("on", want.includes(c.dataset.src));
+  for (const c of $$("[data-src]", preset.closest(".src-groups") ?? preset.parentElement)) toggleChip(c, want.includes(c.dataset.src));
   return true;
 }
 const chosenSources = (id) => $$(`#${id} .chip.on[data-src]`).map((c) => c.dataset.src);
@@ -322,7 +328,9 @@ const state = {
   topicNames: new Map(),
   dismissed: new Set(),
   feedTopic: 0,
+  unreadOnly: false,
   feedOffset: 0,
+  saved: { query: "", source: "", year: "", order: "saved" },
   search: { q: "", sources: null, days: "30", field: "all", sort: "date", results: [], page: 0 },
 };
 
@@ -372,7 +380,7 @@ const NAV = [
 function renderSide() {
   const a = state.app;
   $("#nav").innerHTML = NAV.filter(([r]) => !(WEB && r === "exports")).map(([r, icon, label]) =>
-    `<a href="#/${r}" data-route="${r}" class="${state.route === r ? "active" : ""}">${I(icon)}<span>${label}</span>` +
+    `<a href="#/${r}" data-route="${r}" aria-label="${label}" ${state.route === r ? 'aria-current="page"' : ""} class="${state.route === r ? "active" : ""}">${I(icon)}<span>${label}</span>` +
     (r === "feed" && a?.unread ? `<span class="count">${a.unread}</span>` : "") + "</a>"
   ).join("");
   if (!a) return;
@@ -407,7 +415,7 @@ function jobCard(j) {
   if (j.status === "running") msg = j.mode === "digest" ? "正在整理…" : `正在下载 PDF：${j.ready + j.failed}/${j.total}`;
   else if (j.status === "waiting") {
     cls = "warn";
-    msg = `ChemRxiv 只允许浏览器下载 PDF：已在浏览器中打开 ${j.browser} 篇，请在每个标签页点「下载」或按 Ctrl+S 存到下载文件夹，` +
+    msg = `仍有 ${j.browser} 篇需要手动下载 PDF。程序最多自动打开前 10 篇。请把文件存到下载文件夹，` +
       `这里会自动收取（还会等 ${Math.max(1, Math.ceil(j.waitLeftMs / 60000))} 分钟）。`;
   } else if (j.status === "building") msg = "正在生成 PDF…";
   else if (j.status === "done") msg = j.message || "已导出";
@@ -439,7 +447,7 @@ function jobCard(j) {
     `</div>${busy && j.mode !== "digest" ? `<div class="bar"><span style="width:${pct}%"></span></div>` : ""}` +
     `<div class="msg ${cls}">${esc(msg)}</div>${btns.length ? `<div class="btns">${btns.join("")}</div>` : ""}` +
     (j.links?.length
-      ? `<div class="links">${j.links.map((l) => `<a href="${esc(l.url)}" target="_blank" rel="noopener"><span>${esc(l.source)}</span>${esc(l.title)}</a>`).join("")}</div>`
+      ? `<div class="links">${j.links.filter((l) => publicLink(l.url)).map((l) => `<a href="${esc(publicLink(l.url))}" target="_blank" rel="noopener"><span>${esc(l.source)}</span>${esc(l.title)}</a>`).join("")}</div>`
       : "") + "</div>";
 }
 
@@ -468,27 +476,30 @@ const scoreClass = (s) => (s >= 65 ? "high" : s >= 40 ? "mid" : "");
 function card(p) {
   state.papers.set(p.uid, p);
   const sel = state.selection.has(p.uid);
+  if (sel) state.selection.set(p.uid, latestRevision(state.selection.get(p.uid), p));
+  const link = publicLink(p.url);
+  const pdf = publicLink(p.pdfUrl);
   const topics = (p.topicIds ?? []).map((id) => state.topicNames.get(id)).filter(Boolean);
   const tags = topics.map((n) => `<span class="tag">${esc(n)}</span>`).join("") +
     (p.matched ?? []).slice(0, 6).map((k) => `<span class="tag kw">${esc(k)}</span>`).join("");
   const cls = ["paper", sel && "selected", p.isRec && !p.read && "unread", p.rating < 0 && "disliked"].filter(Boolean).join(" ");
   return `<article class="${cls}" data-uid="${esc(p.uid)}">
-  <div class="pick"><input type="checkbox" data-act="select" ${sel ? "checked" : ""} title="选中后可批量导出 PDF"></div>
+  <div class="pick"><input type="checkbox" data-act="select" ${sel ? "checked" : ""} aria-label="选择 ${esc(p.title)}" title="勾选后批量导出 PDF 或引用"></div>
   <div>
     <div class="meta">
-      <span class="src ${p.source}">${esc(srcName(p.source))}</span>
+      <span class="src ${esc(p.source)}">${esc(srcName(p.source))}</span>
       <span title="${esc(p.updated)}">${fmtDate(p.updated)}</span>
       ${p.version > 1 ? `<span class="ver">v${p.version}</span>` : ""}
       ${p.categories.slice(0, 3).map((c) => `<span class="cat">${esc(c)}</span>`).join("")}
       ${p.score != null ? `<span class="score ${scoreClass(p.score)}" title="相关度（0–100）">${p.score}</span>` : ""}
     </div>
-    <h3 class="title" lang="en"><a href="${esc(p.url)}" target="_blank" rel="noopener" data-act="read">${p.titleHtml}</a></h3>
+    <h3 class="title" lang="en">${link ? `<a href="${esc(link)}" target="_blank" rel="noopener" data-act="read">${p.titleHtml}</a>` : p.titleHtml}</h3>
     <div class="authors">${authorsShort(p.authors)}</div>
     ${tags ? `<div class="tags">${tags}</div>` : ""}
     <div class="abstract collapsed" lang="en" data-act="expand">${p.abstractHtml || "<p>（没有摘要）</p>"}</div>
     <div class="actions">
-      <button class="btn ghost" data-act="toggle">${I("chev")}<span>展开摘要</span></button>
-      <a class="btn ghost" href="${esc(p.pdfUrl)}" target="_blank" rel="noopener" data-act="read">${I("file")}PDF</a>
+      <button class="btn ghost" data-act="toggle" aria-expanded="false">${I("chev")}<span>展开摘要</span></button>
+      ${pdf ? `<a class="btn ghost" href="${esc(pdf)}" target="_blank" rel="noopener" data-act="read">${I("file")}PDF</a>` : ""}
       ${p.hasPdf ? `<button class="btn ghost" data-act="local" title="用本机的 PDF 阅读器打开已下载的文件">${I("folder")}本地PDF</button>` : ""}
       <button class="btn ghost${p.starred ? " on" : ""}" data-act="star">${I("star")}${p.starred ? "已收藏" : "收藏"}</button>
       <span class="sep"></span>
@@ -509,7 +520,14 @@ function rerender(p) {
 
 function setExpanded(art, open) {
   $(".abstract", art).classList.toggle("collapsed", !open);
+  $('[data-act="toggle"]', art).setAttribute("aria-expanded", String(open));
   $('[data-act="toggle"] span', art).textContent = open ? "收起摘要" : "展开摘要";
+}
+
+// Search results survive navigation. Reflect edits from the feed and saved list in the cached cards.
+function syncMarks(p) {
+  const cached = state.search.results.find((item) => item.uid === p.uid);
+  if (cached) Object.assign(cached, { starred: p.starred, rating: p.rating, read: p.read, hasPdf: p.hasPdf });
 }
 
 function markRead(p, art) {
@@ -517,9 +535,14 @@ function markRead(p, art) {
   p.read = true;
   art?.classList.remove("unread");
   api("/api/mark", { method: "POST", body: { uid: p.uid, read: true } }).then(() => {
+    syncMarks(p);
     if (state.app) state.app.unread = Math.max(0, state.app.unread - 1);
     renderSide();
-  }).catch(() => {});
+  }).catch((e) => {
+    p.read = false;
+    art?.classList.add("unread");
+    fail(e);
+  });
 }
 
 async function paperAction(act, el, art) {
@@ -552,7 +575,9 @@ async function paperAction(act, el, art) {
     case "star": {
       const r = await api("/api/mark", { method: "POST", body: { uid: p.uid, starred: !p.starred } });
       p.starred = r.mark.starred;
-      rerender(p);
+      syncMarks(p);
+      if (state.route === "saved" && !p.starred) state.handlers["refresh-saved"]?.();
+      else rerender(p);
       toast(p.starred ? "已收藏" : "已取消收藏");
       return;
     }
@@ -567,6 +592,7 @@ async function paperAction(act, el, art) {
         if (state.app) state.app.unread = Math.max(0, state.app.unread - 1);
         renderSide();
       }
+      syncMarks(p);
       rerender(p);
       if (rating > 0) toast("记下了：以后会多推荐类似的文章");
       if (rating < 0) toast("记下了：以后会少推荐类似的文章");
@@ -611,6 +637,7 @@ main.addEventListener("drop", async (e) => {
     await api(`/api/pdf?uid=${encodeURIComponent(art.dataset.uid)}`, { method: "POST", body: f, raw: true });
     const p = state.papers.get(art.dataset.uid);
     p.hasPdf = true;
+    syncMarks(p);
     rerender(p);
     toast("已关联这篇的 PDF，导出时会直接使用");
   } catch (err) {
@@ -625,11 +652,52 @@ function renderSelbar() {
   const bar = $("#selbar");
   bar.hidden = !n;
   if (!n) return;
-  bar.innerHTML = `<span>已选 <b>${n}</b> 篇</span>
-    <button class="btn primary" data-exp="merged" title="目录 + 全文，带书签">${I("download")}导出为一个PDF</button>
-    <button class="btn" data-exp="separate">逐篇PDF</button>
-    <button class="btn" data-exp="digest">摘要清单</button>
-    <button class="btn ghost" data-exp="clear" title="取消选择">${I("x")}</button>`;
+  bar.innerHTML = `<button class="btn ghost" data-exp="review" title="查看跨页选择">已选 <b>${n}</b> 篇</button>
+    <div class="menu-wrap split">
+      <button class="btn primary" data-exp="merged" title="目录 + 全文，带书签">${I("download")}合并 PDF</button>
+      <button class="btn primary" data-exp="pdf-menu" aria-label="更多 PDF 导出选项">${I("chev")}</button>
+    </div>
+    <div class="menu-wrap"><button class="btn" data-exp="cite">引用${I("chev")}</button></div>
+    <button class="btn ghost" data-exp="clear" aria-label="取消选择" title="取消选择">${I("x")}</button>`;
+}
+
+function reviewSelection() {
+  modal.innerHTML = `<div class="dialog" role="dialog" aria-modal="true" aria-labelledby="sel-title">
+    <header><h2 id="sel-title">已选文献 · ${state.selection.size}</h2>
+      <button class="btn ghost x" aria-label="关闭">${I("x")}</button></header>
+    <div class="body">${[...state.selection.values()].map((p) =>
+      `<div class="sel-item"><span class="src ${esc(p.source)}">${esc(srcName(p.source))}</span><span>${esc(p.title)}</span>` +
+      `<button class="btn small ghost" data-remove="${esc(p.uid)}">移除</button></div>`
+    ).join("")}</div></div>`;
+  modal.hidden = false;
+  $(".x", modal).focus();
+  modal.onclick = (ev) => {
+    if (ev.target.closest(".x")) return closeModal();
+    const item = ev.target.closest("[data-remove]");
+    if (!item) return;
+    state.selection.delete(item.dataset.remove);
+    item.closest(".sel-item").remove();
+    const art = $(`.paper[data-uid="${CSS.escape(item.dataset.remove)}"]`);
+    if (art) {
+      art.classList.remove("selected");
+      $('[data-act="select"]', art).checked = false;
+    }
+    renderSelbar();
+    if (!state.selection.size) return closeModal();
+    $("#sel-title").textContent = `已选文献 · ${state.selection.size}`;
+  };
+}
+
+function downloadCitations(format) {
+  const text = citationText([...state.selection.values()], format, srcName);
+  const mime = format === "ris" ? "application/x-research-info-systems" : "application/x-bibtex";
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: mime + ";charset=utf-8" }));
+  a.download = `PreprintRadar-${fmtDate(Date.now())}.${format}`;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
 }
 
 function clearSelection() {
@@ -645,7 +713,7 @@ function selectUids(uids) {
   for (const uid of uids) {
     const p = state.papers.get(uid);
     if (!p) continue;
-    state.selection.set(uid, p);
+    state.selection.set(uid, latestRevision(state.selection.get(uid), p));
     const art = $(`.paper[data-uid="${CSS.escape(uid)}"]`);
     if (art) {
       art.classList.add("selected");
@@ -663,7 +731,8 @@ function selectionTitle() {
 }
 
 async function startExport(uids, mode, title) {
-  if (!uids.length) return toast("请先选择文章", true);
+  if (!uids.length) throw new Error("请先选择文章");
+  if (uids.length > 200) throw new Error("每次最多导出 200 篇 PDF，请分批选择。引用可一次导出全部。");
   const job = await api("/api/export", { method: "POST", body: { uids, mode, title } });
   toast(`开始导出 ${job.total} 篇（${job.modeLabel}）`);
   poll();
@@ -673,7 +742,21 @@ $("#selbar").addEventListener("click", (ev) => {
   const b = ev.target.closest("[data-exp]");
   if (!b) return;
   if (b.dataset.exp === "clear") return clearSelection();
-  startExport([...state.selection.keys()], b.dataset.exp, selectionTitle()).then(clearSelection).catch(fail);
+  if (b.dataset.exp === "review") return reviewSelection();
+  if (b.dataset.exp === "cite") return openMenu(b, [
+    { label: "BibTeX (.bib)", sub: "LaTeX、Overleaf", run: () => downloadCitations("bib") },
+    { label: "RIS (.ris)", sub: "Zotero、EndNote", run: () => downloadCitations("ris") },
+  ]);
+  const exportSelected = async (mode) => {
+    const uids = [...state.selection.keys()];
+    await startExport(uids, mode, selectionTitle());
+    clearSelection();
+  };
+  if (b.dataset.exp === "pdf-menu") return openMenu(b, [
+    { label: "逐篇 PDF", run: () => exportSelected("separate") },
+    { label: "摘要清单 PDF", run: () => exportSelected("digest") },
+  ]);
+  exportSelected("merged").catch(fail);
 });
 
 // ---------------------------------------------------------------- menus & modal
@@ -690,10 +773,10 @@ function openMenu(anchor, items) {
     if (!b) return;
     e.stopPropagation();
     closeMenu();
-    Promise.resolve(items[Number(b.dataset.i)].run()).catch(fail);
+    Promise.resolve().then(() => items[Number(b.dataset.i)].run()).catch(fail);
   });
   (anchor.closest(".menu-wrap") ?? anchor.parentElement).append(m);
-  setTimeout(() => document.addEventListener("click", closeMenu, { once: true }), 0);
+  setTimeout(() => document.addEventListener("click", () => m.remove(), { once: true }), 0);
 }
 const closeMenu = () => $("#popmenu")?.remove();
 
@@ -755,10 +838,13 @@ function renderStrip() {
 function renderTopicFilter() {
   const el = $("#topic-filter");
   const topics = state.app?.topics ?? [];
-  if (!el || topics.length < 2) return el && (el.innerHTML = "");
-  el.innerHTML = [[0, "全部主题"], ...topics.map((t) => [t.id, t.name])]
-    .map(([id, name]) => `<span class="chip${state.feedTopic === id ? " on" : ""}" data-act="filter" data-id="${id}">${esc(name)}</span>`)
+  if (!el || !topics.length) return el && (el.innerHTML = "");
+  if (!topics.some((t) => t.id === state.feedTopic)) state.feedTopic = 0;
+  const chips = [[0, "全部主题"], ...topics.map((t) => [t.id, t.name])]
+    .map(([id, name]) => `<button class="chip${state.feedTopic === id ? " on" : ""}" aria-pressed="${state.feedTopic === id}" data-act="filter" data-id="${id}">${esc(name)}</button>`)
     .join("");
+  el.innerHTML = `<label class="check"><input type="checkbox" data-change="unread" ${state.unreadOnly ? "checked" : ""}>只看未读</label>` +
+    (topics.length > 1 ? chips : "");
 }
 
 function batchHtml({ run, papers }) {
@@ -779,22 +865,31 @@ function onboarding() {
     <div class="more"><button class="btn" data-act="new-topic">${I("plus")}自定义主题</button></div>`;
 }
 
+let feedRequest = 0;
 async function loadFeed(more) {
   const feed = $("#feed");
   if (!feed) return;
+  const request = ++feedRequest;
+  if (!more) renderTopicFilter();
   if (!state.app.topics.length && !more) {
     feed.innerHTML = onboarding();
     $("#feed-more").innerHTML = "";
     return;
   }
-  if (!more) state.feedOffset = 0;
-  const data = await api(`/api/feed?offset=${state.feedOffset}&limit=6&topic=${state.feedTopic || ""}`);
-  state.feedOffset += data.batches.length;
+  // Opening the last unread item in a batch removes that run from the server's unread window.
+  const offset = !more ? 0 : state.unreadOnly
+    ? $$(".batch", feed).filter((b) => $(".paper.unread", b)).length
+    : state.feedOffset;
+  const data = await api(`/api/feed?offset=${offset}&limit=6&topic=${state.feedTopic || ""}&unread=${state.unreadOnly ? 1 : 0}`);
+  if (request !== feedRequest || !feed.isConnected) return;
+  if (!more) state.batches.clear();
+  state.feedOffset = offset + data.batches.length;
   const html = data.batches.map(batchHtml).join("");
   if (more) feed.insertAdjacentHTML("beforeend", html);
   else {
-    feed.innerHTML = html ||
-      `<div class="empty"><img src="icon.svg" alt=""><h2>还没有推荐</h2><p>点「立即推荐」马上抓取一次，或等待下次自动推荐。</p></div>`;
+    feed.innerHTML = html || (state.unreadOnly
+      ? `<div class="empty"><h2>已读完</h2><p>当前范围没有未读推荐。</p></div>`
+      : `<div class="empty"><img src="icon.svg" alt=""><h2>还没有推荐</h2><p>点「立即推荐」马上抓取一次，或等待下次自动推荐。</p></div>`);
   }
   $("#feed-more").innerHTML = data.hasMore ? `<button class="btn" data-act="feed-more">加载更早的推荐</button>` : "";
 }
@@ -814,14 +909,18 @@ async function renderFeed() {
     "run-now": runNow,
     "read-all": async () => {
       await api("/api/feed/read", { method: "POST", body: {} });
+      for (const p of state.search.results) p.read = true;
       state.app.unread = 0;
       renderSide();
       await loadFeed(false);
     },
     "feed-more": () => loadFeed(true),
+    unread: (el) => {
+      state.unreadOnly = el.checked;
+      return loadFeed(false);
+    },
     filter: (el) => {
       state.feedTopic = Number(el.dataset.id);
-      renderTopicFilter();
       return loadFeed(false);
     },
     "batch-select": (el) => selectUids(state.batches.get(Number(el.dataset.run)) ?? []),
@@ -846,7 +945,6 @@ async function renderFeed() {
     "new-topic": () => openTopicEditor(),
   };
   renderStrip();
-  renderTopicFilter();
   await loadFeed(false);
 }
 
@@ -858,11 +956,12 @@ function renderSearch() {
   s.sources = (s.sources ?? rememberedSearchSources() ?? defaultSources()).filter((x) => known.has(x));
   const opt = (v, label, cur) => `<option value="${v}" ${String(cur) === v ? "selected" : ""}>${label}</option>`;
   main.innerHTML = `<div class="page"><div class="page-head"><div><h1>搜索</h1>
-    <div class="sub">实时检索 arXiv、ChemRxiv、bioRxiv 等 28 个预印本平台与开放仓库；勾选结果即可一键导出 PDF</div></div></div>
+    <div class="sub">检索 arXiv、ChemRxiv、bioRxiv 等 ${sources().length} 个来源，勾选论文即可导出 PDF、BibTeX 或 RIS</div></div></div>
     <form class="searchbar" id="sform" autocomplete="off">
-      <div class="row"><input type="text" id="sq" placeholder='例如："C-H activation" photoredox -review' value="${esc(s.q)}">
+      <div class="row"><input type="text" id="sq" aria-label="检索关键词" placeholder='例如："C-H activation" photoredox -review' value="${esc(s.q)}">
         <button class="btn primary" type="submit">${I("search")}搜索</button></div>
-      <div class="row srcrow"><span class="lbl">来源</span>${sourceChips("ssrc", s.sources)}</div>
+      <details class="source-picker"><summary>来源 <b id="source-count"></b> <span id="source-list"></span></summary>
+        ${sourceChips("ssrc", s.sources)}</details>
       <div class="row opts">
         <span>时间 <select id="sdays">${
     [["7", "最近 7 天"], ["30", "最近 30 天"], ["90", "最近 3 个月"], ["365", "最近 1 年"], ["0", "不限"]]
@@ -882,69 +981,110 @@ function renderSearch() {
         <tr><td><code>(MOF, COF) "water harvesting"</code></td><td>括号组合条件</td></tr>
       </table></div>
     </form>
-    <div id="sresults"></div><div class="more" id="smore"></div></div>`;
-  $("#ssrc").addEventListener("click", chipClick);
+    <div id="sstatus" role="status"></div><div id="sresults"></div><div class="more" id="smore"></div></div>`;
+  const summarize = () => {
+    const selected = chosenSources("ssrc");
+    $("#source-count").textContent = `${selected.length}/${known.size}`;
+    $("#source-list").textContent = selected.slice(0, 5).map(srcName).join("、") + (selected.length > 5 ? " 等" : "");
+  };
+  summarize();
+  $("#ssrc").addEventListener("click", (e) => {
+    if (chipClick(e)) summarize();
+  });
   $("#sform").addEventListener("submit", (e) => {
     e.preventDefault();
-    s.q = $("#sq").value.trim();
-    s.sources = chosenSources("ssrc");
+    const query = $("#sq").value.trim();
+    const selected = chosenSources("ssrc");
+    if (!query) return toast("请输入关键词", true);
+    if (!selected.length) return toast("至少选择一个来源", true);
+    s.q = query;
+    s.sources = selected;
     rememberSearchSources(s.sources);
     s.days = $("#sdays").value;
     s.field = $("#sfield").value;
     s.sort = $("#ssort").value;
-    if (!s.q) return toast("请输入关键词", true);
-    if (!s.sources.length) return toast("至少选择一个来源", true);
+    $(".source-picker").open = false;
     doSearch(0);
   });
   state.handlers = {
     syntax: () => ($("#syntax").hidden = !$("#syntax").hidden),
     "search-more": () => doSearch(s.page + 1),
+    "search-retry": () => doSearch(s.page, true),
     "select-results": () => selectUids(s.results.map((p) => p.uid)),
-    "save-as-topic": () =>
-      openTopicEditor(null, { name: s.q.slice(0, 30), query: s.q, sources: s.sources, arxivCats: [], enabled: true }),
+    "save-as-topic": () => {
+      const query = s.field === "all" ? s.q : `${s.field}:(${s.q})`;
+      openTopicEditor(null, { name: s.q.slice(0, 30), query, sources: s.sources, arxivCats: [], enabled: true });
+    },
   };
-  if (s.results.length || s.interpreted) renderResults();
+  renderResults();
   $("#sq").focus();
 }
 
-async function doSearch(page) {
+let searchRequest = 0;
+async function doSearch(page, retry = false) {
   const s = state.search;
-  if (page === 0) {
-    $("#sresults").innerHTML = `<div class="banner"><span class="spinner"></span><div class="grow">正在检索 ${
-      s.sources.length > 3 ? `${s.sources.length} 个预印本平台` : s.sources.map(srcName).join("、")
-    }…</div></div>`;
-    $("#smore").innerHTML = "";
-  } else $("#smore").innerHTML = '<span class="spinner"></span>';
-  const params = new URLSearchParams({ q: s.q, sources: s.sources.join(","), days: s.days, field: s.field, sort: s.sort, page });
+  if ((retry || page) && s.loading) return;
+  const request = ++searchRequest;
+  const ids = retry ? s.diagnostics.filter((d) => d.status === "error").map((d) => d.source) : s.sources;
+  if (!retry && !page) Object.assign(s, { page: 0, results: [], interpreted: "", hasMore: false, notes: [], diagnostics: [] });
+  s.loading = `正在${retry ? "重试" : "检索"} ${ids.length > 3 ? `${ids.length} 个来源` : ids.map(srcName).join("、")}…`;
+  s.error = "";
+  renderResults();
+  const params = new URLSearchParams({ q: s.q, sources: ids.join(","), days: s.days, field: s.field, sort: s.sort, page });
+  if (retry) params.set("retry", "1");
   try {
     const r = await api(`/api/search?${params}`);
-    s.page = page;
-    s.hasMore = r.hasMore;
-    s.interpreted = r.interpreted;
-    s.notes = r.notes;
-    const seen = new Set(page ? s.results.map((p) => p.uid) : []);
-    s.results = [...(page ? s.results : []), ...r.papers.filter((p) => !seen.has(p.uid))];
-    if (state.route === "search") renderResults();
-  } catch (e) {
-    if (state.route === "search") {
-      $("#sresults").innerHTML = `<div class="notes">${esc(e.message)}</div>`;
-      $("#smore").innerHTML = "";
+    if (request !== searchRequest) return;
+    Object.assign(s, mergeSearch(s, r, page, retry, srcName));
+    // A page may complete while another view is open. Update citations there too.
+    if (state.route !== "search") {
+      for (const p of s.results) {
+        if (state.selection.has(p.uid)) state.selection.set(p.uid, latestRevision(state.selection.get(p.uid), p));
+      }
     }
+  } catch (e) {
+    if (request !== searchRequest) return;
+    s.error = e.message;
   }
+  s.loading = "";
+  if (state.route === "search") renderResults();
+}
+
+function sourceReport(diagnostics = [], canRetry = false) {
+  if (!diagnostics.length) return "";
+  const failed = diagnostics.filter((d) => d.status === "error").length;
+  const limited = diagnostics.filter((d) => d.status === "limited").length;
+  const label = { ok: "完成", error: "失败", limited: "部分" };
+  const stats = [`本次检索 · ${diagnostics.length} 个来源`, limited && `${limited} 个部分返回`, failed && `${failed} 个失败`];
+  const rows = diagnostics.map((d) =>
+    `<li><b>${esc(srcName(d.source))}</b><span class="${esc(d.status)}">${label[d.status]}</span>` +
+    `<span>${d.status === "error" ? "—" : `匹配 ${Number(d.matched)} / 检查 ${Number(d.scanned)}`}</span>` +
+    `<span>${(d.elapsedMs / 1000).toFixed(1)} s</span></li>`
+  ).join("");
+  return `<div class="source-report"><details><summary>${stats.filter(Boolean).join(" · ")}</summary><ul>${rows}</ul></details>` +
+    (canRetry && failed ? `<button class="btn small" data-act="search-retry">${I("refresh")}重试失败来源</button>` : "") + "</div>";
 }
 
 function renderResults() {
   const s = state.search;
-  $("#sresults").innerHTML = (s.notes?.length ? `<div class="notes">${s.notes.map((n) => `<div>${esc(n)}</div>`).join("")}</div>` : "") +
+  $("#sstatus").innerHTML = s.loading
+    ? `<div class="banner"><span class="spinner"></span>${esc(s.loading)}</div>`
+    : s.error ? `<div class="notes">${esc(s.error)}</div>` : "";
+  const allFailed = s.diagnostics?.length && s.diagnostics.every((d) => d.status === "error");
+  $("#sresults").innerHTML = sourceReport(s.diagnostics, !s.loading) +
+    (s.notes?.length ? `<div class="notes">${s.notes.map((n) => `<div>${esc(n)}</div>`).join("")}</div>` : "") +
     (s.interpreted
       ? `<div class="interp">解析为：<b>${esc(s.interpreted)}</b> · 已加载 ${s.results.length} 篇
-        <button class="btn small ghost" data-act="select-results">全选结果</button>
+        ${s.results.length ? '<button class="btn small ghost" data-act="select-results">全选结果</button>' : ""}
         <button class="btn small ghost" data-act="save-as-topic">${I("plus")}保存为兴趣主题</button></div>`
       : "") +
     (s.results.length
       ? `<div class="list">${s.results.map(card).join("")}</div>`
-      : `<div class="empty"><h2>没有找到匹配的文章</h2><p>试试放宽时间范围，或减少关键词。</p></div>`);
-  $("#smore").innerHTML = s.hasMore ? `<button class="btn" data-act="search-more">加载更多</button>` : "";
+      : !s.interpreted || s.loading || allFailed ? ""
+      : `<div class="empty"><h2>暂未找到匹配的文章</h2><p>${s.hasMore ? "可以继续加载更多结果。" : "试试放宽时间范围，或减少关键词。"}</p></div>`);
+  $("#smore").innerHTML = s.loading && s.results.length
+    ? '<span class="spinner"></span>'
+    : s.hasMore ? `<button class="btn" data-act="search-more">加载更多</button>` : "";
 }
 
 // ---------------------------------------------------------------- topics
@@ -954,7 +1094,7 @@ function tplCard(t, i) {
     `<div class="q">${esc(t.query)}</div><div class="chips">${t.sources.map(srcBadge).join("")}` +
     `${t.arxivCats.map((c) => `<span class="chip">${esc(c)}</span>`).join("")}</div></button>`;
 }
-const srcBadge = (s) => `<span class="src ${s}">${esc(srcName(s))}</span>`;
+const srcBadge = (s) => `<span class="src ${esc(s)}">${esc(srcName(s))}</span>`;
 /** Templates not added yet, with their index in TEMPLATES */
 const templatesLeft = (topics) =>
   TEMPLATES.map((t, i) => [t, i]).filter(([t]) => !topics.some((x) => x.name === t.name));
@@ -984,14 +1124,16 @@ function topicCard(t) {
 let topicsCache = [];
 async function renderTopics() {
   topicsCache = await api("/api/topics");
+  if (state.route !== "topics") return;
   main.innerHTML = `<div class="page"><div class="page-head"><div><h1>兴趣主题</h1>
     <div class="sub">自动推荐按这些主题筛选新文章；在文章上点「相关 / 不相关」，排序会越来越贴合你</div></div>
-    <div class="tools"><button class="btn primary" data-act="new-topic">${I("plus")}新建主题</button></div></div>
+    <div class="tools"><span id="topic-transfer"></span><button class="btn primary" data-act="new-topic">${I("plus")}新建主题</button></div></div>
     ${topicsCache.length ? `<div class="grid">${topicsCache.map(topicCard).join("")}</div>` : ""}
     ${templatesLeft(topicsCache).length ? `<div class="templates"><h2>${topicsCache.length ? "从模板添加" : "从一个模板开始"}</h2>
     <p>点一下就会添加，之后可以随时修改关键词和分类。</p>
     <div class="grid">${templatesLeft(topicsCache).map(([t, i]) => tplCard(t, i)).join("")}</div></div>` : ""}</div>`;
   const byId = (el) => topicsCache.find((t) => t.id === Number(el.dataset.id));
+  mountTopicTransfer({ api, toast, refresh: async () => { await poll(); await renderTopics(); } });
   state.handlers = {
     "new-topic": () => openTopicEditor(),
     "use-template": (el) => addTemplate(Number(el.dataset.i)),
@@ -1018,7 +1160,7 @@ async function renderTopics() {
 function openTopicEditor(t = null, preset = null, previewNow = false) {
   const v = t ?? preset ?? { name: "", query: "", sources: defaultSources(), arxivCats: [], enabled: true };
   const known = new Set([...ARXIV_CATS.map(([c]) => c), ...ARXIV_NAME.keys()]);
-  const catChip = ([c, n]) => `<span class="chip${v.arxivCats.includes(c) ? " on" : ""}" data-cat="${c}" title="${c}">${n}</span>`;
+  const catChip = ([c, n]) => `<button type="button" class="chip${v.arxivCats.includes(c) ? " on" : ""}" data-cat="${c}" aria-pressed="${v.arxivCats.includes(c)}" title="${c}">${n}</button>`;
   const allPicked = v.arxivCats.filter((c) => ARXIV_NAME.has(c) && !ARXIV_CATS.some(([x]) => x === c)).length;
   modal.innerHTML = `<div class="dialog"><header><h2>${t ? "编辑主题" : "新建兴趣主题"}</h2>
     <button class="btn ghost x" data-m="close">${I("x")}</button></header>
@@ -1054,13 +1196,17 @@ function openTopicEditor(t = null, preset = null, previewNow = false) {
   });
 
   let timer = 0;
+  const queryInput = $("#tq");
   const check = async () => {
-    const q = $("#tq").value;
+    if (!queryInput.isConnected) return;
+    const q = queryInput.value;
     if (!q.trim()) {
-      $("#tq-check").innerHTML = "关键词为空时，只按 arXiv 分类订阅（ChemRxiv 需要关键词）";
+      $("#tq-check").className = "";
+      $("#tq-check").textContent = "关键词为空时，只按 arXiv 分类订阅，其他来源需要关键词。";
       return;
     }
     const r = await api("/api/query/check", { method: "POST", body: { query: q } });
+    if (!queryInput.isConnected || queryInput.value !== q) return;
     $("#tq-check").className = r.ok ? "ok" : "bad";
     $("#tq-check").textContent = r.ok ? `解析为：${r.interpreted}` : `⚠ ${r.error}`;
   };
@@ -1070,23 +1216,27 @@ function openTopicEditor(t = null, preset = null, previewNow = false) {
   });
   if (v.query) check().catch(() => {});
 
+  let previewId = 0;
   const preview = async () => {
+    const id = ++previewId;
     const box = $("#tpreview");
     box.innerHTML = '<div class="banner"><span class="spinner"></span><div class="grow">正在用最近 7 天的新文章预览…</div></div>';
     try {
       const r = await api("/api/topics/preview", { method: "POST", body: { ...collect(), name: collect().name || "预览", days: 7 } });
-      box.innerHTML = (r.notes.length ? `<div class="notes">${r.notes.map((n) => `<div>${esc(n)}</div>`).join("")}</div>` : "") +
+      if (id !== previewId) return;
+      box.innerHTML = sourceReport(r.diagnostics) +
+        (r.notes.length ? `<div class="notes">${r.notes.map((n) => `<div>${esc(n)}</div>`).join("")}</div>` : "") +
         `<div class="form-row"><label>最近 7 天匹配 ${r.total} 篇${r.total > r.papers.length ? `（显示前 ${r.papers.length} 篇）` : ""}</label>` +
         (r.papers.length
           ? `<div class="preview">${
             r.papers.map((p) =>
               `<div class="item"><span class="score ${scoreClass(p.score)}">${p.score}</span><span class="t">${p.titleHtml}</span>` +
-              `<span class="src ${p.source}">${esc(srcName(p.source))}</span></div>`
+              `<span class="src ${esc(p.source)}">${esc(srcName(p.source))}</span></div>`
             ).join("")
           }</div>`
           : "<small>没有匹配的文章。可以放宽关键词，或者加上 * 前缀匹配。</small>") + "</div>";
     } catch (e) {
-      box.innerHTML = `<div class="notes">${esc(e.message)}</div>`;
+      if (id === previewId) box.innerHTML = `<div class="notes">${esc(e.message)}</div>`;
     }
   };
 
@@ -1096,7 +1246,7 @@ function openTopicEditor(t = null, preset = null, previewNow = false) {
     if (chip) {
       // a category can show twice (common row and the full list): keep both in step
       const on = !chip.classList.contains("on");
-      for (const c of $$(`[data-cat="${chip.dataset.cat}"]`, modal)) c.classList.toggle("on", on);
+      for (const c of $$(`[data-cat="${chip.dataset.cat}"]`, modal)) toggleChip(c, on);
       return;
     }
     const b = e.target.closest("[data-m]");
@@ -1124,21 +1274,64 @@ function openTopicEditor(t = null, preset = null, previewNow = false) {
 
 async function renderSaved() {
   const { papers } = await api("/api/saved");
+  if (state.route !== "saved") return;
+  const filters = state.saved;
+  const options = (values, selected, name = (v) => v) => values.map((v) =>
+    `<option value="${esc(v)}" ${v === selected ? "selected" : ""}>${esc(name(v))}</option>`
+  ).join("");
+  const ids = [...new Set(papers.map((p) => p.source))].sort((a, b) => srcName(a).localeCompare(srcName(b)));
+  const years = [...new Set(papers.map((p) => p.published.slice(0, 4)).filter((year) => /^\d{4}$/.test(year)))].sort().reverse();
+  if (!ids.includes(filters.source)) filters.source = "";
+  if (!years.includes(filters.year)) filters.year = "";
   main.innerHTML = `<div class="page"><div class="page-head"><div><h1>收藏</h1>
-    <div class="sub">在任意文章上点「收藏」，就会出现在这里</div></div>
-    ${papers.length ? `<div class="tools"><button class="btn" data-act="select-all">全选</button></div>` : ""}</div>
-    ${
-    papers.length
-      ? `<div class="list">${papers.map(card).join("")}</div>`
-      : `<div class="empty"><img src="icon.svg" alt=""><h2>还没有收藏</h2><p>在推荐或搜索结果里点「收藏」。</p></div>`
-  }</div>`;
-  state.handlers = { "select-all": () => selectUids(papers.map((p) => p.uid)) };
+    <div class="sub">筛选收藏，勾选后导出 PDF 或 BibTeX、RIS 引用。</div></div></div>
+    <div id="saved-tools" hidden>
+      <div class="searchbar"><div class="row">
+        <input type="text" id="saved-query" placeholder="筛选标题、作者、DOI 或编号" aria-label="筛选收藏" value="${esc(filters.query)}">
+        <button class="btn ghost" data-act="reset-saved">重置</button>
+      </div><div class="row opts">
+        <select id="saved-source" aria-label="来源"><option value="">全部来源</option>${options(ids, filters.source, srcName)}</select>
+        <select id="saved-year" aria-label="发表年份"><option value="">全部年份</option>${options(years, filters.year)}</select>
+        <select id="saved-order" aria-label="排序">${options(["saved", "date", "title"], filters.order,
+          (o) => ({ saved: "收藏顺序", date: "最新发表", title: "标题顺序" })[o])}</select>
+        <span id="saved-count" role="status"></span><button class="btn small" data-act="select-all">全选结果</button>
+      </div></div>
+    </div>
+    <div id="saved-results"></div></div>`;
+  let visible = [];
+  const refresh = () => {
+    filters.query = $("#saved-query").value;
+    filters.source = $("#saved-source").value;
+    filters.year = $("#saved-year").value;
+    filters.order = $("#saved-order").value;
+    const total = papers.filter((p) => p.starred).length;
+    visible = filterSaved(papers, filters);
+    $("#saved-tools").hidden = !total;
+    $("#saved-count").textContent = `${visible.length} / ${total} 篇`;
+    $('[data-act="select-all"]').disabled = !visible.length;
+    $("#saved-results").innerHTML = visible.length
+      ? `<div class="list">${visible.map(card).join("")}</div>`
+      : total ? `<div class="empty"><h2>没有符合筛选条件的收藏</h2><button class="btn" data-act="reset-saved">清除筛选</button></div>`
+      : `<div class="empty"><img src="icon.svg" alt=""><h2>还没有收藏</h2><p>在推荐或搜索结果里点「收藏」。</p></div>`;
+  };
+  $("#saved-tools").addEventListener("input", refresh);
+  state.handlers = {
+    "refresh-saved": refresh,
+    "select-all": () => selectUids(visible.map((p) => p.uid)),
+    "reset-saved": () => {
+      $("#saved-query").value = "";
+      for (const el of $$("#saved-tools select")) el.selectedIndex = 0;
+      refresh();
+    },
+  };
+  refresh();
 }
 
 // ---------------------------------------------------------------- exports
 
 async function renderExports() {
   const rows = await api("/api/exports");
+  if (state.route !== "exports") return;
   const dir = state.app.settings.exportDir;
   main.innerHTML = `<div class="page"><div class="page-head"><div><h1>导出记录</h1>
     <div class="sub">导出文件与简报保存在 <span class="path">${esc(dir)}</span></div></div>
@@ -1158,7 +1351,7 @@ async function renderExports() {
           : ""
       }</div>`
     ).join("") ||
-    `<div class="empty"><img src="icon.svg" alt=""><h2>还没有导出过</h2><p>勾选文章，在底部点「导出为一个PDF」。</p></div>`
+    `<div class="empty"><img src="icon.svg" alt=""><h2>还没有导出过</h2><p>勾选文章，在底部点「合并 PDF」。</p></div>`
   }</div></div>`;
   state.handlers = {
     "open-dir": () => api("/api/open", { method: "POST", body: { kind: "path", target: dir } }),
@@ -1407,13 +1600,14 @@ const ROUTES = {
 
 function go() {
   const r = (location.hash.match(/^#\/(\w+)/) ?? [])[1];
-  state.route = ROUTES[r] ? r : "feed";
+  state.route = Object.hasOwn(ROUTES, r) ? r : "feed";
   closeMenu();
   closeModal();
   state.handlers = {};
+  state.papers.clear();
   renderSide();
   main.scrollTop = 0;
-  Promise.resolve(ROUTES[state.route]()).catch(fail);
+  Promise.resolve().then(() => ROUTES[state.route]()).catch(fail);
 }
 
 window.addEventListener("hashchange", go);

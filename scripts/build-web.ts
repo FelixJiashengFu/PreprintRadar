@@ -23,14 +23,14 @@ const bundle = await new Deno.Command(Deno.execPath(), {
 }).output();
 if (!bundle.success) Deno.exit(1);
 
-for (const f of ["app.js", "style.css", "icon.svg"]) Deno.copyFileSync(join(root, "web", f), join(site, f));
+for (const f of ["app.js", "library.js", "topic-transfer.js", "style.css", "icon.svg"]) Deno.copyFileSync(join(root, "web", f), join(site, f));
 Deno.copyFileSync(join(root, "assets", "icon.png"), join(site, "assets", "icon.png"));
-Deno.copyFileSync(join(root, "docs", "feed.png"), join(site, "og.png"));
+Deno.copyFileSync(join(root, "docs", "search.png"), join(site, "og.png"));
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 const title = `${APP_NAME} · arXiv / ChemRxiv / bioRxiv 等预印本搜索、定时推荐、一键导出 PDF`;
 const description =
-  "预印本雷达（PreprintRadar）：同时检索 arXiv、ChemRxiv、bioRxiv、medRxiv、Research Square、Preprints.org、SSRN、SocArXiv、PsyArXiv、Knowledge Commons 等 28 个预印本平台与开放仓库的最新论文（覆盖理工、医学、社科和人文），" +
+  "预印本雷达（PreprintRadar）：同时检索 arXiv、ChemRxiv、bioRxiv、medRxiv、Research Square、Preprints.org、SSRN、SocArXiv、PsyArXiv、Knowledge Commons 等 " + SOURCES.length + " 个预印本平台与开放仓库的最新论文（覆盖理工、医学、社科和人文），" +
   "按兴趣主题定时推荐，一键导出 PDF 合集。Search and get scheduled recommendations of the latest preprints from arXiv, ChemRxiv, bioRxiv and more.";
 const sourcesList = SOURCES.map((s) => `<li><b>${esc(s.name)}</b> — ${esc(s.field)}</li>`).join("");
 
@@ -70,7 +70,7 @@ const seo = `<article class="page seo">
       <h2>功能</h2><ul>
         <li>实时搜索：布尔语法（短语、前缀 *、排除 -、标题 / 作者限定），按时间和相关度排序</li>
         <li>兴趣主题与定时推荐：设定关键词与 arXiv 分类，每隔 N 小时或每天定时推荐，越用越懂你</li>
-        <li>一键导出：合并成带目录和书签的 PDF、逐篇打包、摘要清单</li>
+        <li>一键导出：合并成带目录和书签的 PDF、逐篇打包、摘要清单、BibTeX 与 RIS 引用</li>
       </ul>
       <p><a href="${DOWNLOAD_URL}">下载 Windows 桌面版</a> · <a href="${REPO_URL}">GitHub 源代码</a></p>
       <noscript><p>这个网页需要启用 JavaScript。</p></noscript>
@@ -79,8 +79,9 @@ const seo = `<article class="page seo">
 let html = Deno.readTextFileSync(join(root, "web", "index.html"));
 html = html
   .replace(/<title>[^<]*<\/title>/, `<title>${esc(title)}</title>${head}`)
+  .replace('href="style.css"', `href="style.css?v=${VERSION}"`)
   .replace('<main id="main"></main>', `<main id="main">${seo}</main>`)
-  .replace('<script type="module" src="app.js"></script>', '<script src="radar-web.js"></script>\n  <script type="module" src="app.js"></script>');
+  .replace('<script type="module" src="app.js"></script>', `<script src="radar-web.js?v=${VERSION}"></script>\n  <script type="module" src="app.js?v=${VERSION}"></script>`);
 Deno.writeTextFileSync(join(site, "index.html"), html);
 
 Deno.writeTextFileSync(

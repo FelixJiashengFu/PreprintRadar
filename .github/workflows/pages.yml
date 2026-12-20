@@ -16,14 +16,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.9
+      - run: deno install --frozen
+      - run: deno task check
+      - if: runner.os == 'Windows'
+        run: deno task build
+
   build:
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
-      - run: deno task test
+          deno-version: v2.9.9
+      - run: deno install --frozen
       - run: deno task web
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
