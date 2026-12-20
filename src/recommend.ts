@@ -1,5 +1,5 @@
 import * as db from "./db.ts";
-import { errMsg, gatherCandidates, pickFair, previewTopic as enginePreview } from "./engine.ts";
+import { errMsg, gatherCandidates, pickFair, runStatus, previewTopic as enginePreview } from "./engine.ts";
 import { log } from "./log.ts";
 import { Profile } from "./rank.ts";
 import type { Paper, Topic } from "./types.ts";
@@ -60,25 +60,27 @@ async function doRun(trigger: string): Promise<RunSummary> {
   }
   const notes: string[] = [];
   try {
-    const { candidates, nFetched } = await gatherCandidates(topics, since, now, buildProfile(), notes, { fresh: true });
+    const { candidates, nFetched, diagnostics } = await gatherCandidates(topics, since, now, buildProfile(), notes, { fresh: true });
     const seen = db.recommendedUids();
     const disliked = db.dislikedUids();
     const fresh = [...candidates.values()].filter((c) =>
       !seen.has(c.paper.uid) && !disliked.has(c.paper.uid) && c.score >= settings.minScore
     );
     const picked = pickFair(fresh, topics, settings.maxPerRun);
-    for (const c of picked) {
-      db.upsertPaper(c.paper);
-      db.insertRec(c.paper.uid, runId, c.topicIds, c.score, c.matched);
-    }
-    const failedAll = nFetched === 0 && notes.length > 0;
-    const status = failedAll ? "error" : notes.length ? "partial" : "ok";
-    db.finishRun(runId, {
-      status,
-      nCandidates: candidates.size,
-      nNew: picked.length,
-      notes,
-      error: failedAll ? notes.join("；") : undefined,
+    const status = runStatus(diagnostics, notes);
+    const failedAll = status === "error";
+    db.transaction(() => {
+      for (const c of picked) {
+        db.upsertPaper(c.paper);
+        db.insertRec(c.paper.uid, runId, c.topicIds, c.score, c.matched);
+      }
+      db.finishRun(runId, {
+        status,
+        nCandidates: candidates.size,
+        nNew: picked.length,
+        notes,
+        error: failedAll ? notes.join("；") : undefined,
+      });
     });
     log(`run ${runId} ${status}: ${nFetched} fetched, ${candidates.size} matched, ${picked.length} new`, notes);
     return {

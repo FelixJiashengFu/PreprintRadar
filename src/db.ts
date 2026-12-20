@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { dirname } from "node:path";
 import { DB_PATH, DEFAULT_SETTINGS, sanitizeSettings, type Settings } from "./config.ts";
 import type { Mark, RecInfo } from "./dto.ts";
+import type { TopicInput } from "./inputs.ts";
 import type { ExportKind, Paper, Source, Topic } from "./types.ts";
 
 export type { Mark, RecInfo } from "./dto.ts";
@@ -44,6 +45,19 @@ export function openDb(path = DB_PATH) {
   db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;");
   db.exec(SCHEMA);
+}
+
+// Synchronous work only. A failed batch must not leave orphan papers or half a recommendation run.
+export function transaction<T>(work: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = work();
+    db.exec("COMMIT");
+    return result;
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
 }
 
 const now = () => new Date().toISOString();
@@ -110,7 +124,8 @@ export function upsertPaper(p: Paper) {
       published = excluded.published, updated = excluded.updated, categories = excluded.categories,
       doi = excluded.doi, url = excluded.url, pdf_url = excluded.pdf_url, comment = excluded.comment,
       journal_ref = excluded.journal_ref, license = excluded.license, fetched_at = excluded.fetched_at
-    WHERE excluded.version >= papers.version
+    WHERE excluded.version > papers.version OR
+      (excluded.version = papers.version AND (papers.updated IS NULL OR julianday(excluded.updated) >= julianday(papers.updated) OR julianday(papers.updated) IS NULL))
   `).run(
     p.uid, p.source, p.extId, p.version, p.title, JSON.stringify(p.authors), p.abstract, p.published, p.updated,
     JSON.stringify(p.categories), p.doi ?? null, p.url, p.pdfUrl, p.comment ?? null, p.journalRef ?? null,
@@ -156,7 +171,7 @@ export function getTopic(id: number): Topic | null {
   return r ? rowToTopic(r) : null;
 }
 
-export type TopicInput = Pick<Topic, "name" | "query" | "sources" | "arxivCats" | "enabled">;
+export type { TopicInput } from "./inputs.ts";
 
 export function createTopic(t: TopicInput): Topic {
   const ts = now();

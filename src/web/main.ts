@@ -5,18 +5,19 @@
  * DataCite and the other servers through Crossref (both allow cross-origin requests), and keeps the
  * visitor's topics, recommendations and stars in localStorage.
  */
+import { exportIds, planImport, searchParams, topicInput } from "../inputs.ts";
 import { type Extra, paperDto } from "../dto.ts";
-import { errMsg, gatherCandidates, pickFair, previewTopic, searchAll, useArxivProvider } from "../engine.ts";
+import { errMsg, gatherCandidates, pickFair, runStatus, previewTopic, searchAll, useArxivProvider } from "../engine.ts";
 import { APP_ID, DOWNLOAD_URL, REPO_URL, VERSION, WEB_URL } from "../meta.ts";
 import { describe, parseQuery, QueryError } from "../query.ts";
 import { Profile } from "../rank.ts";
 import { computeNextRun } from "../schedule.ts";
 import { arxivViaDatacite } from "../sources/datacite.ts";
-import { DEFAULT_SOURCES, isSource, SOURCE_GROUPS, SOURCES } from "../sources/registry.ts";
+import { SOURCE_GROUPS, SOURCES } from "../sources/registry.ts";
 import { plainTitle } from "../text.ts";
 import type { ExportMode, Paper, Topic } from "../types.ts";
 import { getWebJob, startWebExport, webJobs } from "./export.ts";
-import { type RunRow, sanitizeWebSettings, store } from "./store.ts";
+import { type RunRow, sanitizeWebSettings, StorageError, store } from "./store.ts";
 
 useArxivProvider(arxivViaDatacite);
 
@@ -28,11 +29,21 @@ class HttpError extends Error {
 
 // papers seen this session (search results, previews) so stars, thumbs and exports can find them
 const seen = new Map<string, Paper>();
-const paperOf = (uid: string) => store.papers[uid] ?? seen.get(uid) ?? null;
+function newer(a: Paper, b: Paper) {
+  return a.version > b.version || (a.version === b.version && Date.parse(a.updated) >= Date.parse(b.updated));
+}
+
+function paperOf(uid: string) {
+  const stored = Object.hasOwn(store.papers, uid) ? store.papers[uid] : undefined;
+  const recent = seen.get(uid);
+  if (!stored || (recent && newer(recent, stored))) return recent ?? null;
+  return stored;
+}
 
 function dtos(items: ({ paper: Paper } & Extra)[]) {
   return items.map(({ paper, ...extra }) => {
-    seen.set(paper.uid, paper);
+    const prev = seen.get(paper.uid);
+    if (!prev || newer(paper, prev)) seen.set(paper.uid, paper);
     return paperDto(paper, extra, store.marks[paper.uid], store.recs[paper.uid], false);
   });
 }
@@ -49,22 +60,6 @@ function topicDto(t: Topic) {
   } catch (e) {
     return { ...t, interpreted: "", error: errMsg(e) };
   }
-}
-
-const CAT_RE = /^[a-z-]+(\.[A-Za-z-]+)?$/;
-
-function topicInput(b: Record<string, unknown>) {
-  const name = String(b.name ?? "").trim().slice(0, 60);
-  if (!name) throw new HttpError(400, "请给主题起个名字");
-  const query = String(b.query ?? "").slice(0, 2000);
-  parseQuery(query);
-  const sources = [...new Set((Array.isArray(b.sources) ? b.sources : []).filter(isSource))];
-  if (!sources.length) throw new HttpError(400, "至少选择一个来源");
-  const arxivCats = (Array.isArray(b.arxivCats) ? b.arxivCats : []).map(String).filter((c) => CAT_RE.test(c)).slice(0, 20);
-  if (!query.trim() && !(sources.includes("arxiv") && arxivCats.length)) {
-    throw new HttpError(400, "请填写关键词（或为 arXiv 选择分类）");
-  }
-  return { name, query, sources, arxivCats, enabled: b.enabled !== false };
 }
 
 // ---------------------------------------------------------------- recommendation runs in the page
@@ -105,28 +100,33 @@ function run(trigger: string) {
     }
     const notes: string[] = [];
     try {
-      const { candidates, nFetched } = await gatherCandidates(topics, new Date(sinceMs), now, buildProfile(), notes, { fresh: true });
+      const { candidates, diagnostics } = await gatherCandidates(topics, new Date(sinceMs), now, buildProfile(), notes, { fresh: true });
       const disliked = new Set(Object.entries(store.marks).filter(([, m]) => m.rating < 0).map(([uid]) => uid));
       const fresh = [...candidates.values()].filter((c) =>
         !store.recs[c.paper.uid] && !disliked.has(c.paper.uid) && c.score >= s.minScore
       );
       const picked = pickFair(fresh, topics, s.maxPerRun);
       for (const c of picked) store.addRec(c.paper, r.id, c.topicIds, c.score, c.matched);
-      const failedAll = nFetched === 0 && notes.length > 0;
+      const status = runStatus(diagnostics, notes);
       store.finishRun(r, {
-        status: failedAll ? "error" : notes.length ? "partial" : "ok",
+        status,
         nCandidates: candidates.size,
         nNew: picked.length,
         notes,
-        error: failedAll ? notes.join("；") : undefined,
+        error: status === "error" ? notes.join("；") : undefined,
       });
       if (picked.length && trigger !== "manual") {
         notify(`预印本雷达：${picked.length} 篇新推荐`, picked.slice(0, 2).map((c) => "• " + plainTitle(c.paper.title)).join("\n"));
       }
     } catch (e) {
+      if (e instanceof StorageError) throw e;
       store.finishRun(r, { status: "error", nCandidates: 0, nNew: 0, notes, error: errMsg(e) });
     }
-  })().finally(() => {
+  })().catch(e => {
+    // The quota error rolled back the whole batch. Keep one in-memory error for the UI and retry timer.
+    const failed = store.startRun(trigger, new Date());
+    Object.assign(failed, { status: "error", error: errMsg(e), finishedAt: new Date().toISOString() });
+  }).finally(() => {
     running = null;
     tick();
   });
@@ -141,7 +141,7 @@ function computeNext() {
 
 function tick() {
   computeNext();
-  if (nextRunAt !== null && Date.now() >= nextRunAt && !running) run("schedule");
+  if (nextRunAt !== null && Date.now() >= nextRunAt && !running && !soonTimer) run("schedule");
 }
 setInterval(tick, 30_000);
 setTimeout(tick, 4000);
@@ -149,7 +149,11 @@ setTimeout(tick, 4000);
 let soonTimer: ReturnType<typeof setTimeout> | undefined;
 function runSoon() {
   clearTimeout(soonTimer);
-  soonTimer = setTimeout(() => run("manual"), 1500);
+  soonTimer = setTimeout(() => {
+    soonTimer = undefined;
+    if (running) return runSoon();
+    if (store.topics.some(t => t.enabled)) run("manual");
+  }, 1500);
 }
 
 // ---------------------------------------------------------------- the API
@@ -177,9 +181,10 @@ function state() {
   };
 }
 
-function feed(limit: number, offset: number, topicId?: number) {
+function feed(limit: number, offset: number, topicId?: number, unreadOnly = false) {
   const byRun = new Map<number, string[]>();
   for (const [uid, r] of Object.entries(store.recs)) {
+    if (unreadOnly && r.read) continue;
     if (topicId && !r.topicIds.includes(topicId)) continue;
     if (!byRun.has(r.runId)) byRun.set(r.runId, []);
     byRun.get(r.runId)!.push(uid);
@@ -224,6 +229,11 @@ async function handle(path: string, opts: { method?: string; body?: unknown }): 
       return { ...state(), warning };
     }
     if (m === "GET" && p === "/api/topics") return store.topics.map(topicDto);
+    if (m === "POST" && p === "/api/topics/import") {
+      const { additions, skipped } = planImport(b, store.topics);
+      store.importTopics(additions);
+      return { added: additions.length, skipped };
+    }
     if (m === "POST" && p === "/api/topics") {
       const t = store.createTopic(topicInput(b));
       if (t.enabled) runSoon();
@@ -244,8 +254,8 @@ async function handle(path: string, opts: { method?: string; body?: unknown }): 
     if (m === "POST" && p === "/api/topics/preview") {
       const input = topicInput({ name: "preview", ...b });
       const days = Math.min(30, Math.max(1, Number(b.days) || 7));
-      const { list, nFetched, notes } = await previewTopic(input, days, buildProfile());
-      return { total: list.length, nFetched, notes, days, papers: dtos(list.slice(0, 40)) };
+      const { list, nFetched, notes, diagnostics } = await previewTopic(input, days, buildProfile());
+      return { total: list.length, nFetched, notes, diagnostics, days, papers: dtos(list.slice(0, 40)) };
     }
     if (m === "POST" && p === "/api/query/check") {
       try {
@@ -255,28 +265,18 @@ async function handle(path: string, opts: { method?: string; body?: unknown }): 
       }
     }
     if (m === "GET" && p === "/api/search") {
-      const sources = [...new Set((q.get("sources") ?? "").split(",").filter(isSource))];
-      const r = await searchAll({
-        q: q.get("q") ?? "",
-        sources: sources.length ? sources : DEFAULT_SOURCES,
-        days: Number(q.get("days")) || null,
-        field: (["ti", "au"].includes(q.get("field") ?? "") ? q.get("field") : "all") as "all" | "ti" | "au",
-        sort: q.get("sort") === "relevance" ? "relevance" : "date",
-        page: Math.max(0, Number(q.get("page")) || 0),
-      }, buildProfile());
-      if (sources.length) {
-        store.settings.searchSources = sources;
-        store.save("settings");
-      }
+      const params = searchParams(q);
+      const r = await searchAll(params, buildProfile());
       return {
         papers: dtos(r.results.map((x) => ({ paper: x.paper, score: x.score, matched: x.matched }))),
         hasMore: r.hasMore,
         interpreted: r.interpreted,
         notes: r.notes,
+        diagnostics: r.diagnostics,
       };
     }
     if (m === "GET" && p === "/api/feed") {
-      return feed(Math.min(20, Number(q.get("limit")) || 6), Number(q.get("offset")) || 0, Number(q.get("topic")) || undefined);
+      return feed(Math.min(20, Number(q.get("limit")) || 6), Number(q.get("offset")) || 0, Number(q.get("topic")) || undefined, q.get("unread") === "1");
     }
     if (m === "POST" && p === "/api/run") {
       if (running) return { started: false, running: true };
@@ -302,6 +302,9 @@ async function handle(path: string, opts: { method?: string; body?: unknown }): 
       return { ok: true, mark: Object.keys(patch).length ? store.setMark(paper, patch) : null };
     }
     if (m === "POST" && p === "/api/feed/read") {
+      if (b.runId !== undefined && (!Number.isSafeInteger(b.runId) || Number(b.runId) <= 0)) {
+        throw new HttpError(400, "推荐批次无效");
+      }
       for (const r of Object.values(store.recs)) if (!b.runId || r.runId === Number(b.runId)) r.read = true;
       store.save("recs");
       return { ok: true };
@@ -312,8 +315,7 @@ async function handle(path: string, opts: { method?: string; body?: unknown }): 
       return { papers: dtos(uids.map(paperOf).filter((x): x is Paper => !!x).map((paper) => ({ paper }))) };
     }
     if (m === "POST" && p === "/api/export") {
-      const papers = (Array.isArray(b.uids) ? b.uids : []).map((u) => paperOf(String(u))).filter((x): x is Paper => !!x);
-      if (!papers.length) throw new HttpError(400, "请先选择文章");
+      const papers = exportIds(b.uids, uid => !!paperOf(uid)).map(uid => paperOf(uid)!);
       const mode = (["merged", "separate", "digest"].includes(String(b.mode)) ? b.mode : "merged") as ExportMode;
       const title = typeof b.title === "string" && b.title.trim() ? b.title.trim() : `文献合集（${papers.length}篇）`;
       return startWebExport(papers, mode, title, (uid) => store.recs[uid]?.matched);

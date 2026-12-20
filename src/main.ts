@@ -94,7 +94,7 @@ async function main() {
   Deno.mkdirSync(DATA_DIR, { recursive: true });
   const existing = await runningInstance();
   if (existing) {
-    if (!flags.has("--background")) {
+    if (!flags.has("--background") && !flags.has("--no-window")) {
       await fetch(`http://127.0.0.1:${existing}/api/window`, { method: "POST", headers: { "X-Radar": "1" } }).catch(() => {});
     }
     return;

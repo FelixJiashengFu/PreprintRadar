@@ -1,6 +1,7 @@
 import { extname, isAbsolute, join, normalize, relative } from "node:path";
 import { APP_ID, APP_NAME, ASSET_DIR, DATA_DIR, sanitizeSettings, VERSION, WEB_DIR } from "./config.ts";
 import * as db from "./db.ts";
+import { exportIds, planImport, searchParams, topicInput } from "./inputs.ts";
 import { type Extra, paperDto } from "./dto.ts";
 import { briefInfo, generateBrief } from "./brief.ts";
 import { cachedPdf, getJob, type Job, MODE_LABEL, recentJobs, skipWait, startExport, storePdf } from "./exporter.ts";
@@ -22,7 +23,7 @@ import {
   showToast,
 } from "./system.ts";
 import { DOWNLOAD_URL, REPO_URL, WEB_URL } from "./meta.ts";
-import { DEFAULT_SOURCES, isSource, SOURCE_GROUPS, SOURCES } from "./sources/registry.ts";
+import { SOURCE_GROUPS, SOURCES } from "./sources/registry.ts";
 import { takeBalloons } from "./tray.ts";
 import type { ExportMode, Paper, Topic } from "./types.ts";
 
@@ -96,22 +97,6 @@ function topicDto(t: Topic) {
     error = errMsg(e);
   }
   return { ...t, interpreted, error };
-}
-
-const CAT_RE = /^[a-z-]+(\.[A-Za-z-]+)?$/;
-
-function topicInput(b: Record<string, unknown>) {
-  const name = String(b.name ?? "").trim().slice(0, 60);
-  if (!name) throw new BadRequest("请给主题起个名字");
-  const query = String(b.query ?? "").slice(0, 2000);
-  parseQuery(query); // throws QueryError
-  const sources = [...new Set((Array.isArray(b.sources) ? b.sources : []).filter(isSource))];
-  if (!sources.length) throw new BadRequest("至少选择一个来源");
-  const arxivCats = (Array.isArray(b.arxivCats) ? b.arxivCats : []).map(String).filter((c) => CAT_RE.test(c)).slice(0, 20);
-  if (!query.trim() && !(sources.includes("arxiv") && arxivCats.length)) {
-    throw new BadRequest("请填写关键词（或为 arXiv 选择分类）");
-  }
-  return { name, query, sources, arxivCats, enabled: b.enabled !== false };
 }
 
 // ---------------------------------------------------------------- state for the UI and the tray
@@ -188,9 +173,10 @@ function allowedPath(target: string): boolean {
 async function readJson(req: Request): Promise<Record<string, unknown>> {
   try {
     const b = await req.json();
-    return b && typeof b === "object" ? b : {};
+    if (b && !Array.isArray(b) && typeof b === "object") return b;
+    throw new BadRequest();
   } catch {
-    return {};
+    throw new BadRequest("请求内容必须是 JSON 对象");
   }
 }
 
@@ -220,6 +206,11 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
 
   // topics
   if (m === "GET" && path === "/api/topics") return json(db.listTopics().map(topicDto));
+  if (m === "POST" && path === "/api/topics/import") {
+    const { additions, skipped } = planImport(await readJson(req), db.listTopics());
+    db.transaction(() => additions.forEach(t => db.createTopic(t)));
+    return json({ added: additions.length, skipped });
+  }
   if (m === "POST" && path === "/api/topics") {
     const t = db.createTopic(topicInput(await readJson(req)));
     if (t.enabled) requestRunSoon();
@@ -241,10 +232,11 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
     const b = await readJson(req);
     const input = topicInput({ name: "preview", ...b });
     const days = Math.min(30, Math.max(1, Number(b.days) || 7));
-    const { list, nFetched, notes } = await previewTopic(input, days);
+    const { list, nFetched, notes, diagnostics } = await previewTopic(input, days);
     return json({
       total: list.length,
       nFetched,
+      diagnostics,
       notes,
       days,
       papers: paperDtos(list.slice(0, 40)),
@@ -262,21 +254,13 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
 
   // search
   if (m === "GET" && path === "/api/search") {
-    const sources = [...new Set((q.get("sources") ?? "").split(",").filter(isSource))];
-    const days = Number(q.get("days")) || null;
-    const r = await search({
-      q: q.get("q") ?? "",
-      sources: sources.length ? sources : DEFAULT_SOURCES,
-      days,
-      field: (["ti", "au"].includes(q.get("field") ?? "") ? q.get("field") : "all") as "all" | "ti" | "au",
-      sort: q.get("sort") === "relevance" ? "relevance" : "date",
-      page: Math.max(0, Number(q.get("page")) || 0),
-    });
+    const r = await search(searchParams(q));
     return json({
       papers: paperDtos(r.results.map((x) => ({ paper: x.paper, score: x.score, matched: x.matched }))),
       hasMore: r.hasMore,
       interpreted: r.interpreted,
       notes: r.notes,
+      diagnostics: r.diagnostics,
     });
   }
 
@@ -320,6 +304,7 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
   }
   if (m === "POST" && path === "/api/feed/read") {
     const b = await readJson(req);
+    if (b.runId !== undefined && (!Number.isSafeInteger(b.runId) || Number(b.runId) <= 0)) return fail("推荐批次无效");
     db.markAllRead(Number(b.runId) || undefined);
     return json({ ok: true, unread: db.unreadCount() });
   }
@@ -330,9 +315,8 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
   // export
   if (m === "POST" && path === "/api/export") {
     const b = await readJson(req);
-    const uids = (Array.isArray(b.uids) ? b.uids : []).map(String).slice(0, 200);
+    const uids = exportIds(b.uids, uid => !!db.getPaper(uid));
     const mode = (["merged", "separate", "digest"].includes(String(b.mode)) ? b.mode : "merged") as ExportMode;
-    if (!uids.length) return fail("请先选择文章");
     return json(jobDto(startExport(uids, mode, typeof b.title === "string" ? b.title : undefined)));
   }
   const jobMatch = path.match(/^\/api\/jobs\/([\w-]+)(\/skip)?$/);

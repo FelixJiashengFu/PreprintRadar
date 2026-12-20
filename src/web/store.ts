@@ -42,6 +42,13 @@ export interface RunRow {
 
 const PREFIX = "radar1:";
 const MAX_RUNS = 60;
+type StoreKey = "settings" | "topics" | "runs" | "recs" | "papers" | "marks";
+
+export class StorageError extends Error {
+  constructor() {
+    super("浏览器未能保存更改，请检查网站存储权限和剩余空间");
+  }
+}
 
 function read<T>(key: string, fallback: T): T {
   try {
@@ -61,7 +68,7 @@ export function sanitizeWebSettings(input: Record<string, unknown>, base: WebSet
   if (typeof input.scheduleEnabled === "boolean") s.scheduleEnabled = input.scheduleEnabled;
   if (input.scheduleMode === "interval" || input.scheduleMode === "daily") s.scheduleMode = input.scheduleMode;
   if (["minutes", "hours", "days"].includes(String(input.intervalUnit))) s.intervalUnit = input.intervalUnit as WebSettings["intervalUnit"];
-  if (typeof input.dailyTime === "string" && /^\d{1,2}:\d{2}$/.test(input.dailyTime)) s.dailyTime = input.dailyTime.padStart(5, "0");
+  if (typeof input.dailyTime === "string" && /^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(input.dailyTime)) s.dailyTime = input.dailyTime.padStart(5, "0");
   if (typeof input.notify === "boolean") s.notify = input.notify;
   if (Array.isArray(input.searchSources)) {
     const src = input.searchSources.filter(isSource);
@@ -75,7 +82,7 @@ export function sanitizeWebSettings(input: Record<string, unknown>, base: WebSet
   return s;
 }
 
-class Store {
+export class Store {
   settings = sanitizeWebSettings(read("settings", {}), DEFAULT_WEB_SETTINGS);
   topics: Topic[] = read("topics", []);
   runs: RunRow[] = read("runs", []);
@@ -83,28 +90,56 @@ class Store {
   papers: Record<string, Paper> = read("papers", {});
   marks: Record<string, Mark & { updatedAt: string }> = read("marks", {});
 
-  save(...keys: ("settings" | "topics" | "runs" | "recs" | "papers" | "marks")[]) {
-    for (const k of keys) {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          localStorage.setItem(PREFIX + k, JSON.stringify(this[k]));
-          break;
-        } catch {
-          // quota: drop the oldest recommendation batches and try again
-          this.prune(Math.floor(this.runs.length / 2));
-        }
+  // Keep the v1 keys so existing libraries stay readable. Write shrinking values first and
+  // roll back related keys together on quota failures. A failed topic save must never prune papers.
+  save(...keys: StoreKey[]): void {
+    const before = new Map<StoreKey, string | null>();
+    const changed: StoreKey[] = [];
+    try {
+      const writes = keys.map(k => {
+        const old = localStorage.getItem(PREFIX + k);
+        before.set(k, old);
+        const value = JSON.stringify(this[k]);
+        return { k, value, delta: value.length - (old?.length ?? 0) };
+      }).sort((a, b) => a.delta - b.delta);
+      for (const { k, value } of writes) {
+        if (before.get(k) === value) continue;
+        localStorage.setItem(PREFIX + k, value);
+        changed.push(k);
       }
+    } catch (e) {
+      for (const k of changed.reverse()) {
+        const old = before.get(k);
+        if (old == null) localStorage.removeItem(PREFIX + k);
+        else localStorage.setItem(PREFIX + k, old);
+      }
+      if (e instanceof DOMException && e.name === "QuotaExceededError" &&
+          keys.includes("runs") && keys.includes("papers") && this.runs.length > 1) {
+        this.prune(Math.ceil(this.runs.length / 2));
+        return this.save(...keys);
+      }
+      const persisted = new Store();
+      for (const k of keys) Object.assign(this, { [k]: persisted[k] });
+      throw new StorageError();
     }
   }
 
   prune(keepRuns = MAX_RUNS) {
-    if (this.runs.length > keepRuns) this.runs = this.runs.slice(-keepRuns);
+    if (this.runs.length > keepRuns) this.runs = keepRuns > 0 ? this.runs.slice(-keepRuns) : [];
     const runIds = new Set(this.runs.map((r) => r.id));
     for (const [uid, r] of Object.entries(this.recs)) if (!runIds.has(r.runId)) delete this.recs[uid];
     for (const uid of Object.keys(this.papers)) if (!this.recs[uid] && !this.marks[uid]) delete this.papers[uid];
   }
 
   // ------------------------------------------------------------ topics
+  importTopics(rows: Omit<Topic, "id" | "createdAt" | "updatedAt">[]) {
+    if (!rows.length) return;
+    const now = new Date().toISOString();
+    const id = Math.max(0, ...this.topics.map(t => t.id));
+    this.topics.push(...rows.map((t, i) => ({ ...t, id: id + i + 1, createdAt: now, updatedAt: now })));
+    this.save("topics");
+  }
+
   createTopic(t: Omit<Topic, "id" | "createdAt" | "updatedAt">): Topic {
     const now = new Date().toISOString();
     const topic = { ...t, id: Math.max(0, ...this.topics.map((x) => x.id)) + 1, createdAt: now, updatedAt: now };
@@ -141,7 +176,7 @@ class Store {
       notes: [],
     };
     this.runs.push(run);
-    this.save("runs");
+    // Only commit completed runs. A closed tab must not leave a permanent "running" row.
     return run;
   }
 
@@ -165,8 +200,10 @@ class Store {
   setMark(p: Paper, patch: Partial<Mark>): Mark {
     const cur = this.marks[p.uid] ?? { rating: 0, starred: false, updatedAt: "" };
     const next = { ...cur, ...patch, updatedAt: new Date().toISOString() };
-    if (!next.rating && !next.starred) delete this.marks[p.uid];
-    else {
+    if (!next.rating && !next.starred) {
+      delete this.marks[p.uid];
+      if (!this.recs[p.uid]) delete this.papers[p.uid];
+    } else {
       this.marks[p.uid] = next;
       this.papers[p.uid] = p;
     }

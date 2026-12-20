@@ -34,7 +34,8 @@ export function tick() {
     log("scheduled run due");
     runRecommendation("schedule").finally(tick);
   }
-  tickBrief();
+  // If both jobs are overdue after sleep/startup, let the catch-up run feed today's brief.
+  if (!isRunning() && !(nextRunAt && raw !== null && raw <= Date.now())) tickBrief();
 }
 
 /** The daily brief: due when today's HH:MM has passed and today has no brief yet. */
