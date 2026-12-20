@@ -3,13 +3,12 @@
  * page inside the export folder. It is printed from a browser (Ctrl+P → 另存为 PDF), so it needs no
  * PDF pipeline and no network: the brief is ready even when every source is unreachable.
  */
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { writeUnique } from "./output.ts";
 import * as db from "./db.ts";
 import { log } from "./log.ts";
 import { errMsg } from "./recommend.ts";
 import { computeNextBrief, localDayKey } from "./schedule.ts";
-import { briefDateLabel, briefHtml, type BriefItem } from "./templates.ts";
+import { briefDateLabel, briefHtml, type BriefItem, sourceSummary } from "./templates.ts";
 import { stampLocal } from "./text.ts";
 
 /** What the last brief covered; also the start of the next window. */
@@ -20,6 +19,11 @@ export interface BriefFile {
   since: string;
 }
 
+interface BriefState extends BriefFile {
+  /** Keep the last accessible file even after a day with no recommendations. */
+  previous?: BriefFile;
+}
+
 const KEY = "brief";
 /** A brief lists at most this many papers (the rest are just counted). */
 const MAX_ITEMS = 30;
@@ -27,8 +31,8 @@ const MAX_ITEMS = 30;
 const MAX_LOOKBACK = 14 * 86_400_000;
 const RETRY_MS = 30 * 60_000;
 
-export function lastBrief(): BriefFile | null {
-  const f = db.kvGet<BriefFile | null>(KEY, null);
+export function lastBrief(): BriefState | null {
+  const f = db.kvGet<BriefState | null>(KEY, null);
   return f && typeof f.at === "string" && !Number.isNaN(Date.parse(f.at)) ? f : null;
 }
 
@@ -72,12 +76,6 @@ export function generateBrief(trigger: "auto" | "manual"): Promise<BriefResult> 
   return running;
 }
 
-function uniquePath(dir: string, stem: string, suffix: string): string {
-  let path = join(dir, stem + suffix);
-  for (let n = 2; existsSync(path); n++) path = join(dir, `${stem} (${n})${suffix}`);
-  return path;
-}
-
 function doGenerate(trigger: "auto" | "manual"): BriefResult {
   const s = db.getSettings();
   const now = new Date();
@@ -99,8 +97,12 @@ function doGenerate(trigger: "auto" | "manual"): BriefResult {
     }));
 
     if (!items.length) {
-      // nothing to write, but move the window on — otherwise tomorrow's brief repeats this check
-      db.kvSet(KEY, { at: now.toISOString(), path: "", n: 0, since: since.toISOString() });
+      // An empty manual preview before the scheduled time must not consume today's slot.
+      if (trigger === "auto") {
+        const previous = prev?.path ? prev : prev?.previous;
+        db.kvSet(KEY, { at: now.toISOString(), path: "", n: 0, since: since.toISOString(), previous });
+        retryAt = 0;
+      }
       log("brief: no new recommendations, nothing written");
       return { ok: true, n: 0, skipped: true, message: "这段时间没有新的推荐，没有生成简报" };
     }
@@ -109,12 +111,11 @@ function doGenerate(trigger: "auto" | "manual"): BriefResult {
       dateLabel: briefDateLabel(now),
       sinceLabel: stampLocal(since),
       total: recs.length,
+      distribution: sourceSummary(recs.map((r) => r.paper)),
       items,
     });
     Deno.mkdirSync(s.exportDir, { recursive: true });
-    const path = uniquePath(s.exportDir, `简报 ${stampLocal(now)}`, ".html");
-    Deno.writeTextFileSync(path, html);
-    db.kvSet(KEY, { at: now.toISOString(), path, n: recs.length, since: since.toISOString() });
+    const path = writeUnique(s.exportDir, `简报 ${stampLocal(now)}`, ".html", new TextEncoder().encode(html));
     db.addExport({
       mode: "brief",
       title: `每日简报 ${localDayKey(now)}`,
@@ -123,6 +124,8 @@ function doGenerate(trigger: "auto" | "manual"): BriefResult {
       path,
       status: "ok",
     });
+    db.kvSet(KEY, { at: now.toISOString(), path, n: recs.length, since: since.toISOString() });
+    retryAt = 0;
     log(`brief: ${recs.length} papers → ${path}`);
     const result: BriefResult = {
       ok: true,
@@ -154,7 +157,7 @@ export function briefInfo() {
   return {
     nextAt: nextBriefAt(),
     running: isBriefRunning(),
-    last: f && f.path ? f : null,
+    last: f?.path ? f : f?.previous ?? null,
     /** the window moved on without a file (nothing new) */
     lastEmptyAt: f && !f.path ? f.at : null,
   };

@@ -2,7 +2,9 @@
  * Plain-text PDF pages in a standard font (Latin only) — the desktop app's fallback when no browser
  * can print, and the web version's contents / placeholder pages.
  */
-import { PDFDocument, PDFHexString, PDFName, type PDFFont, PDFString, rgb, StandardFonts } from "pdf-lib";
+import { PDFDocument, PDFHexString, PDFName, type PDFFont, rgb, StandardFonts } from "pdf-lib";
+import { externalUrl } from "./render.ts";
+import type { Entry } from "./templates.ts";
 import { sourceInfo, sourceName } from "./sources/registry.ts";
 import { plainTitle } from "./text.ts";
 import type { Paper } from "./types.ts";
@@ -26,10 +28,15 @@ function wrap(text: string, font: PDFFont, size: number, width: number): string[
   const lines: string[] = [];
   let line = "";
   for (let word of text.split(" ")) {
-    // a URL or a long formula wider than the page is cut by characters
-    while (font.widthOfTextAtSize(word, size) > width) {
-      let n = word.length - 1;
-      while (n > 1 && font.widthOfTextAtSize(word.slice(0, n), size) > width) n--;
+    // A bounded probe keeps even a long unbroken formula from being measured in full on every line.
+    while (font.widthOfTextAtSize(word.slice(0, 512), size) > width) {
+      let n = 1;
+      let high = Math.min(512, word.length);
+      while (n + 1 < high) {
+        const mid = (n + high) >> 1;
+        if (font.widthOfTextAtSize(word.slice(0, mid), size) <= width) n = mid;
+        else high = mid;
+      }
       if (line) lines.push(line);
       lines.push(word.slice(0, n));
       line = "";
@@ -59,19 +66,23 @@ export async function simpleTextDoc(blocks: Block[]): Promise<PDFDocument> {
   let y = 785;
   for (const b of blocks) {
     const font = b.bold ? bold : regular;
+    const href = b.link ? externalUrl(b.link) : "";
+    const uri = href
+      ? PDFHexString.of(Array.from(new TextEncoder().encode(href), (n) => n.toString(16).padStart(2, "0")).join(""))
+      : null;
     for (const line of wrap(winAnsi(b.text), font, b.size, 487)) {
       if (y < 60) {
         page = doc.addPage([595.28, 841.89]);
         y = 785;
       }
-      page.drawText(line, { x: 54, y, size: b.size, font, color: b.link ? LINK : b.muted ? MUTED : INK });
-      if (b.link) {
+      page.drawText(line, { x: 54, y, size: b.size, font, color: uri ? LINK : b.muted ? MUTED : INK });
+      if (uri) {
         const annot = doc.context.register(doc.context.obj({
           Type: "Annot",
           Subtype: "Link",
           Rect: [54, y - 2, 54 + font.widthOfTextAtSize(line, b.size), y + b.size],
           Border: [0, 0, 0],
-          A: { Type: "Action", S: "URI", URI: PDFString.of(b.link) },
+          A: { Type: "Action", S: "URI", URI: uri },
         }));
         page.node.addAnnot(annot);
       }
@@ -83,7 +94,7 @@ export async function simpleTextDoc(blocks: Block[]): Promise<PDFDocument> {
 }
 
 const idLine = (p: Paper) =>
-  `${sourceName(p.source)} | ${p.source === "arxiv" ? `arXiv:${p.extId}` : p.doi} | ${(p.updated || p.published).slice(0, 10)}`;
+  `${sourceName(p.source)} | ${p.source === "arxiv" ? `arXiv:${p.extId}` : p.doi ?? p.extId} | ${(p.updated || p.published).slice(0, 10)}`;
 
 /** Contents: numbered titles, authors, source line, page numbers or a link for missing PDFs. */
 export function textContents(title: string, subtitle: string, entries: { paper: Paper; startPage?: number; missing?: boolean }[]) {
@@ -97,6 +108,22 @@ export function textContents(title: string, subtitle: string, entries: { paper: 
       e.missing
         ? { text: `${idLine(e.paper)} | PDF not included - open: ${e.paper.pdfUrl}`, size: 9, gap: 9, link: e.paper.pdfUrl }
         : { text: `${idLine(e.paper)}${e.startPage ? ` | page ${e.startPage}` : ""}`, size: 9, gap: 9, muted: true },
+    ]),
+  ]);
+}
+
+/** No local print engine available. Keep the abstract and a clickable record in the fallback. */
+export function textDigest(title: string, subtitle: string, entries: Entry[]) {
+  return simpleTextDoc([
+    { text: title, size: 20, bold: true },
+    { text: subtitle, size: 10, gap: 14, muted: true },
+    ...entries.flatMap((e, i) => [
+      { text: `${i + 1}. ${e.paper.title}`, size: 12, bold: true },
+      { text: e.paper.authors.join(", "), size: 9, muted: true },
+      { text: idLine(e.paper), size: 9, link: e.paper.url },
+      ...(e.file ? [{ text: e.file, size: 9, muted: true }] : []),
+      ...(e.missing ? [{ text: `PDF not included: ${e.paper.pdfUrl}`, size: 9, link: e.paper.pdfUrl }] : []),
+      { text: e.paper.abstract || "No abstract available.", size: 10, gap: 16 },
     ]),
   ]);
 }

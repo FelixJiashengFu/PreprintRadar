@@ -2,15 +2,16 @@
 /**
  * One-click export in the browser. A web page may only fetch PDFs whose server sends CORS headers —
  * of our sources that is arXiv alone — so the others are listed as links (and get a placeholder page
- * in the merged PDF). The desktop app downloads all of them.
+ * in the merged PDF). Desktop can also use downloaded local files.
  */
-import { PDFDocument } from "pdf-lib";
+import { buildCollection, loadPaperPdf, paperFilename, pdfMarkers } from "../collection.ts";
 import { errMsg } from "../engine.ts";
 import { politeFetch } from "../http.ts";
-import { addOutline, textContents, textPlaceholder } from "../pdftext.ts";
+import { textContents } from "../pdftext.ts";
+import { externalUrl } from "../render.ts";
 import { sourceName } from "../sources/registry.ts";
-import { digestHtml, type Entry } from "../templates.ts";
-import { plainTitle, safeFilename, stampLocal, surname } from "../text.ts";
+import { digestHtml, type Entry, sourceSummary } from "../templates.ts";
+import { plainTitle, safeFilename, stampLocal } from "../text.ts";
 import type { ExportMode, Paper } from "../types.ts";
 import { makeZip } from "../zip.ts";
 
@@ -47,14 +48,21 @@ const jobs = new Map<string, WebJob>();
 export const getWebJob = (id: string) => jobs.get(id) ?? null;
 export const webJobs = () => [...jobs.values()].reverse().slice(0, 6);
 
-const hasPdfHeader = (b: Uint8Array) => new TextDecoder().decode(b.subarray(0, 1024)).includes("%PDF-");
+/** Retain recent download links but release old in-memory blobs in long-running tabs. */
+function pruneJobs() {
+  const finished = [...jobs.values()].reverse().filter((j) => j.finishedAt);
+  for (const job of finished.slice(6)) {
+    if (job.output) URL.revokeObjectURL(job.output);
+    jobs.delete(job.id);
+  }
+}
 
 async function fetchPdf(p: Paper): Promise<Uint8Array | null> {
   if (p.source !== "arxiv") return null;
   try {
     const r = await politeFetch(p.pdfUrl, { timeoutMs: 120_000, retries: 1 });
     const b = new Uint8Array(await r.arrayBuffer());
-    return r.ok && hasPdfHeader(b) ? b : null;
+    return r.ok && pdfMarkers(b) ? b : null;
   } catch {
     return null;
   }
@@ -97,6 +105,7 @@ export function startWebExport(
     links: [],
     waitLeftMs: 0,
   };
+  pruneJobs();
   jobs.set(job.id, job);
   run(job, papers, matched).catch((e) => {
     job.status = "error";
@@ -110,10 +119,11 @@ async function run(job: WebJob, papers: Paper[], matched: (uid: string) => strin
   const stamp = stampLocal();
   const day = stamp.slice(0, 10);
   const entries: Entry[] = papers.map((p) => ({ paper: p, matched: matched(p.uid) }));
+  const subtitle = `${papers.length} 篇 · ${sourceSummary(papers)} · ${day}`;
   const stem = `${stamp} ${safeFilename(job.title, 60)}`;
 
   if (job.mode === "digest") {
-    const html = digestHtml(job.title, `${papers.length} 篇 · ${day} 生成`, entries)
+    const html = digestHtml(job.title, subtitle, entries)
       .replace("</body>", "<script>addEventListener('load',()=>setTimeout(()=>print(),400))</script></body>");
     job.output = URL.createObjectURL(new Blob([html], { type: "text/html" }));
     job.openLabel = "打开打印版";
@@ -140,67 +150,49 @@ async function run(job: WebJob, papers: Paper[], matched: (uid: string) => strin
     pdfs.push(b);
     count(job);
   }
-  job.links = papers.filter((_, i) => !pdfs[i]).map((p) => ({ title: plainTitle(p.title), url: p.pdfUrl, source: sourceName(p.source) }));
   job.status = "building";
-
+  function failed(i: number) {
+    job.items[i].state = "failed";
+    job.items[i].note = "PDF 无法读取，已保留链接";
+    pdfs[i] = null;
+  }
   if (job.mode === "merged") {
-    const docs = await Promise.all(
-      pdfs.map((b) => b ? PDFDocument.load(b, { ignoreEncryption: true, updateMetadata: false }).catch(() => null) : null),
-    );
-    const subtitle = `${papers.length} papers · ${papers.length - job.links.length} full texts · ${day}`;
-    const counts = docs.map((d) => (d ? d.getPageCount() : 1));
-    const contents = entries.map((e, i) => ({ paper: e.paper, missing: !docs[i], startPage: 0 }));
-    // page numbers depend on the contents' own length: re-render until stable
-    let coverPages = 1;
-    let cover = await textContents("Collection", subtitle, contents);
-    for (let pass = 0; pass < 3; pass++) {
-      let page = coverPages + 1;
-      contents.forEach((c, i) => {
-        c.startPage = page;
-        page += counts[i];
-      });
-      cover = await textContents(`${papers.length} preprints, ${day}`, subtitle, contents);
-      if (cover.getPageCount() === coverPages) break;
-      coverPages = cover.getPageCount();
-    }
-    const out = await PDFDocument.create();
-    for (const pg of await out.copyPages(cover, cover.getPageIndices())) out.addPage(pg);
-    const marks = [{ title: "目录 Contents", page: 0 }];
-    for (const [i, doc] of docs.entries()) {
-      marks.push({ title: `${i + 1}. ${plainTitle(papers[i].title)}`, page: out.getPageCount() });
-      let copied = false;
-      if (doc) {
-        try {
-          for (const pg of await out.copyPages(doc, doc.getPageIndices())) out.addPage(pg);
-          copied = true;
-        } catch { /* fall through to a placeholder */ }
-      }
-      if (!copied) {
-        const ph = await textPlaceholder(papers[i]);
-        const [pg] = await out.copyPages(ph, [0]);
-        out.addPage(pg);
-      }
-    }
-    addOutline(out, marks);
-    out.setTitle(job.title);
-    out.setCreator("PreprintRadar (web)");
-    job.filename = `${stem}.pdf`;
-    job.output = download(await out.save(), "application/pdf", job.filename);
-  } else {
-    const width = Math.max(2, String(papers.length).length);
-    const files: { name: string; data: Uint8Array }[] = [
-      { name: "00 目录与摘要.html", data: new TextEncoder().encode(digestHtml(job.title, `${papers.length} 篇 · ${day}`, entries)) },
-    ];
-    pdfs.forEach((b, i) => {
-      const p = papers[i];
-      if (!b) return;
-      const year = (p.published || p.updated).slice(0, 4);
-      const who = p.authors.length ? surname(p.authors[0]) + " " : "";
-      files.push({ name: `${String(i + 1).padStart(width, "0")} ${safeFilename(`${who}${year} - ${p.title}`, 100)}.pdf`, data: b });
+    const bytes = await buildCollection({
+      entries,
+      title: job.title,
+      creator: "PreprintRadar (web)",
+      read: (i) => pdfs[i],
+      failed,
+      cover: () => {
+        const full = entries.filter((e) => !e.missing).length;
+        return textContents(`${papers.length} preprints, ${day}`, `${full} full texts · ${sourceSummary(papers)}`, entries);
+      },
     });
+    job.filename = `${stem}.pdf`;
+    job.output = download(bytes, "application/pdf", job.filename);
+  } else {
+    const files: { name: string; data: Uint8Array }[] = [];
+    for (const [i, entry] of entries.entries()) {
+      const b = pdfs[i];
+      if (b) {
+        try {
+          await loadPaperPdf(b);
+          entry.file = paperFilename(entry.paper, i, papers.length);
+          files.push({ name: entry.file, data: b });
+        } catch {
+          failed(i);
+        }
+      }
+      entry.missing = !entry.file;
+    }
+    const html = digestHtml(job.title, subtitle, entries);
+    files.unshift({ name: "00 目录与摘要.html", data: new TextEncoder().encode(html) });
     job.filename = `${stem}.zip`;
     job.output = download(makeZip(files), "application/zip", job.filename);
   }
+  count(job);
+  job.links = papers.filter((_, i) => entries[i].missing)
+    .map((p) => ({ title: plainTitle(p.title), url: externalUrl(p.pdfUrl) || externalUrl(p.url), source: sourceName(p.source) }));
   job.status = "done";
   job.finishedAt = new Date().toISOString();
   job.message = job.links.length ? `已下载；另外 ${job.links.length} 篇请点下面的链接在新标签页打开` : `已下载 ${job.filename}`;

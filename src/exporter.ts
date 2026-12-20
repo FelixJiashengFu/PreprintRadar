@@ -6,9 +6,10 @@
  * arXiv PDFs are downloaded directly. ChemRxiv only serves PDFs to real browsers, so those are opened
  * in the user's browser and picked up from the Downloads folder once saved.
  */
-import { PDFDocument } from "pdf-lib";
-import { addOutline, textContents, textPlaceholder } from "./pdftext.ts";
-import { copyFileSync, existsSync } from "node:fs";
+import type { PDFDocument } from "pdf-lib";
+import { buildCollection, loadPaperPdf, paperFilename, pdfMarkers } from "./collection.ts";
+import { createExportFolder, writeUnique } from "./output.ts";
+import { textContents, textDigest } from "./pdftext.ts";
 import { join } from "node:path";
 import { APP_NAME, PDF_CACHE, type Settings, TMP_DIR, VERSION } from "./config.ts";
 import * as db from "./db.ts";
@@ -17,8 +18,8 @@ import { log } from "./log.ts";
 import { errMsg } from "./recommend.ts";
 import { sourceInfo } from "./sources/registry.ts";
 import { htmlToPdf, openUrl } from "./system.ts";
-import { coverHtml, digestHtml, type Entry, placeholderHtml } from "./templates.ts";
-import { plainTitle, safeFilename, stampLocal, surname } from "./text.ts";
+import { sourceSummary, coverHtml, digestHtml, type Entry, placeholderHtml } from "./templates.ts";
+import { plainTitle, safeFilename, stampLocal } from "./text.ts";
 import type { ExportMode, Paper, Source } from "./types.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -68,7 +69,7 @@ export function skipWait(id: string) {
 }
 
 export function startExport(uids: string[], mode: ExportMode, title?: string, auto = false): Job {
-  const papers = db.getPapers(uids);
+  const papers = db.getPapers([...new Set(uids)]);
   if (!papers.length) throw new Error("没有找到要导出的文章");
   const job: Job = {
     id: crypto.randomUUID().slice(0, 8),
@@ -94,22 +95,17 @@ export function startExport(uids: string[], mode: ExportMode, title?: string, au
 
 const cacheFile = (p: Paper) => join(PDF_CACHE, `${p.source}_${p.extId.replace(/[^\w.-]+/g, "_")}_v${p.version}.pdf`);
 
-/** "%PDF-" within the first KB (the spec allows leading junk). */
-function hasPdfHeader(b: Uint8Array): boolean {
-  const n = Math.min(b.length - 5, 1024);
-  for (let i = 0; i < n; i++) {
-    if (b[i] === 0x25 && b[i + 1] === 0x50 && b[i + 2] === 0x44 && b[i + 3] === 0x46 && b[i + 4] === 0x2d) return true;
-  }
-  return false;
-}
-
+/** Browsers can expose a PDF before the last bytes have reached the disk. */
 export function isPdfFile(path: string): boolean {
   try {
-    const f = Deno.openSync(path);
-    const buf = new Uint8Array(1029);
-    const n = f.readSync(buf) ?? 0;
-    f.close();
-    return hasPdfHeader(buf.subarray(0, n));
+    using f = Deno.openSync(path);
+    const size = f.statSync().size;
+    const head = new Uint8Array(Math.min(size, 1031));
+    const tail = new Uint8Array(Math.min(size, 4096));
+    f.readSync(head);
+    f.seekSync(size - tail.length, Deno.SeekMode.Start);
+    f.readSync(tail);
+    return pdfMarkers(head, tail);
   } catch {
     return false;
   }
@@ -121,10 +117,16 @@ export function cachedPdf(p: Paper): string | null {
 }
 
 export function storePdf(p: Paper, bytes: Uint8Array): string {
-  if (!hasPdfHeader(bytes)) throw new Error("这不是有效的 PDF 文件");
+  if (!pdfMarkers(bytes)) throw new Error("这不是完整的 PDF 文件");
   Deno.mkdirSync(PDF_CACHE, { recursive: true });
   const f = cacheFile(p);
-  Deno.writeFileSync(f, bytes);
+  const tmp = join(PDF_CACHE, `${crypto.randomUUID()}.part`);
+  try {
+    Deno.writeFileSync(tmp, bytes, { createNew: true });
+    Deno.renameSync(tmp, f);
+  } finally {
+    try { Deno.removeSync(tmp); } catch { /* already renamed */ }
+  }
   return f;
 }
 
@@ -142,15 +144,16 @@ const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** A PDF the user saved from the browser, recognised by the site's file name for it or by the title. */
 export function findInDownloads(p: Paper, dir: string): string | null {
-  if (!dir) return null;
+  if (!dir || !p.extId) return null;
   const id = escRe(p.extId.toLowerCase());
   const prefix = DOWNLOAD_PREFIX[p.source];
   const idRe = prefix
-    ? new RegExp(`${prefix}[^a-z0-9]*${id}(?![a-z0-9])`)
+    ? new RegExp(`${prefix}[^a-z0-9]*${id}(?:v[0-9]+)?(?![a-z0-9])`)
     : p.extId.length >= 6
-    ? new RegExp(`(?<![a-z0-9])${id}(?![0-9])`)
+    ? new RegExp(`(?<![a-z0-9])${id}(?:v[0-9]+)?(?![a-z0-9])`)
     : /(?!)/;
-  const titleKey = slugKey(p.title).slice(0, 40);
+  const titleKey = slugKey(p.title);
+  const versionRe = new RegExp(`${id}[._-]?v([0-9]+)(?![0-9])`, "i");
   let best: { path: string; mtime: number } | null = null;
   try {
     for (const e of Deno.readDirSync(dir)) {
@@ -158,18 +161,28 @@ export function findInDownloads(p: Paper, dir: string): string | null {
       const byId = idRe.test(e.name.toLowerCase());
       const byTitle = titleKey.length >= 20 && slugKey(e.name).includes(titleKey);
       if (!byId && !byTitle) continue;
+      const version = e.name.match(versionRe)?.[1];
+      if (version && Number(version) !== p.version) continue;
       const full = join(dir, e.name);
-      const mtime = Deno.statSync(full).mtime?.getTime() ?? 0;
-      if (!best || mtime > best.mtime) best = { path: full, mtime };
+      try {
+        const mtime = Deno.statSync(full).mtime?.getTime() ?? 0;
+        if ((!best || mtime > best.mtime) && isPdfFile(full)) best = { path: full, mtime };
+      } catch { /* a browser download was renamed while we scanned */ }
     }
   } catch { /* folder missing */ }
-  return best && isPdfFile(best.path) ? best.path : null;
+  return best?.path ?? null;
 }
 
 function adopt(p: Paper, from: string, it: JobItem) {
-  it.file = storePdf(p, Deno.readFileSync(from));
+  try {
+    it.file = storePdf(p, Deno.readFileSync(from));
+  } catch (e) {
+    log("Could not import downloaded PDF", errMsg(e));
+    return false;
+  }
   it.state = "ready";
   it.note = "已从下载文件夹导入";
+  return true;
 }
 
 async function acquire(p: Paper, it: JobItem, downloadsDir: string) {
@@ -180,7 +193,7 @@ async function acquire(p: Paper, it: JobItem, downloadsDir: string) {
     return;
   }
   const saved = findInDownloads(p, downloadsDir);
-  if (saved) return adopt(p, saved, it);
+  if (saved && adopt(p, saved, it)) return;
   // ChemRxiv, SSRN, ESSOAr… answer programs with a Cloudflare challenge: don't knock, hand it to the browser
   if (sourceInfo(p.source).pdf === "browser") {
     it.state = "browser";
@@ -190,7 +203,7 @@ async function acquire(p: Paper, it: JobItem, downloadsDir: string) {
   try {
     const res = await politeFetch(p.pdfUrl, { timeoutMs: 180_000, retries: 2, accept: "application/pdf" });
     const bytes = new Uint8Array(await res.arrayBuffer());
-    if (res.ok && hasPdfHeader(bytes)) {
+    if (res.ok && pdfMarkers(bytes)) {
       it.file = storePdf(p, bytes);
       it.state = "ready";
     } else if (res.status === 403 || /html/i.test(res.headers.get("content-type") ?? "")) {
@@ -198,7 +211,7 @@ async function acquire(p: Paper, it: JobItem, downloadsDir: string) {
       it.note = "网站不让程序下载，需在浏览器中下载";
     } else {
       it.state = "failed";
-      it.note = `下载失败（HTTP ${res.status}）`;
+      it.note = res.ok ? "收到的 PDF 不完整" : `下载失败（HTTP ${res.status}）`;
     }
   } catch (e) {
     it.state = "failed";
@@ -222,9 +235,15 @@ async function waitForBrowser(job: Job, byUid: Map<string, Paper>, s: Settings) 
     for (const it of job.items) {
       if (it.state !== "browser") continue;
       const p = byUid.get(it.uid)!;
+      const cached = cachedPdf(p); // A drag-and-drop upload also satisfies a waiting export.
+      if (cached) {
+        it.file = cached;
+        it.state = "ready";
+        it.note = "已导入 PDF";
+        continue;
+      }
       const f = findInDownloads(p, s.downloadsDir);
-      if (f) adopt(p, f, it);
-      else left++;
+      if (!f || !adopt(p, f, it)) left++;
     }
     if (!left) break;
   }
@@ -250,7 +269,7 @@ async function htmlDoc(html: string): Promise<PDFDocument | null> {
   const pdfPath = join(TMP_DIR, `${crypto.randomUUID()}.pdf`);
   try {
     if (!(await printHtml(html, pdfPath))) return null;
-    return await PDFDocument.load(Deno.readFileSync(pdfPath));
+    return await loadPaperPdf(Deno.readFileSync(pdfPath));
   } catch (e) {
     log("htmlDoc failed", e);
     return null;
@@ -261,103 +280,55 @@ async function htmlDoc(html: string): Promise<PDFDocument | null> {
   }
 }
 
-async function buildMerged(job: Job, papers: Paper[], entries: Entry[], subtitle: string, outPath: string) {
-  const docs: (PDFDocument | null)[] = [];
-  for (const it of job.items) {
-    let doc: PDFDocument | null = null;
-    if (it.state === "ready" && it.file) {
-      try {
-        doc = await PDFDocument.load(Deno.readFileSync(it.file), { ignoreEncryption: true, updateMetadata: false });
-      } catch (e) {
-        it.state = "failed";
-        it.note = "PDF 无法解析，未能合并";
-        log(`cannot parse ${it.file}`, errMsg(e));
-      }
-    }
-    docs.push(doc);
-  }
-  entries.forEach((e, i) => (e.missing = !docs[i]));
-  const missing = entries.filter((e) => e.missing);
-  let placeholders = missing.length ? await htmlDoc(placeholderHtml(missing)) : null;
-  if (placeholders && placeholders.getPageCount() !== missing.length) placeholders = null;
-
-  // page numbers in the contents depend on the contents' own length: re-render until stable
-  const counts = docs.map((d) => (d ? d.getPageCount() : 1));
-  let coverPages = 1;
-  let cover: PDFDocument | null = null;
-  for (let pass = 0; pass < 3; pass++) {
-    let page = coverPages + 1;
-    entries.forEach((e, i) => {
-      e.startPage = page;
-      page += counts[i];
-    });
-    cover = (await htmlDoc(coverHtml(job.title, subtitle, entries))) ?? (await textContents(job.title, subtitle, entries));
-    if (cover.getPageCount() === coverPages) break;
-    coverPages = cover.getPageCount();
-  }
-
-  const out = await PDFDocument.create();
-  for (const pg of await out.copyPages(cover!, cover!.getPageIndices())) out.addPage(pg);
-  const marks = [{ title: "目录", page: 0 }];
-  let ph = 0;
-  for (const [i, doc] of docs.entries()) {
-    marks.push({ title: `${i + 1}. ${plainTitle(papers[i].title)}`, page: out.getPageCount() });
-    let copied = false;
-    if (doc) {
-      try {
-        for (const pg of await out.copyPages(doc, doc.getPageIndices())) out.addPage(pg);
-        copied = true;
-      } catch (e) {
-        job.items[i].note = "PDF 合并失败";
-        log(`copyPages failed for ${papers[i].uid}`, errMsg(e));
-      }
-    }
-    if (!copied) {
-      const src = doc === null && placeholders ? placeholders : await textPlaceholder(papers[i]);
-      const idx = src === placeholders ? ph++ : 0;
-      const [pg] = await out.copyPages(src, [idx]);
-      out.addPage(pg);
-    }
-  }
-  addOutline(out, marks);
-  out.setTitle(job.title);
-  out.setCreator(`${APP_NAME} ${VERSION}`);
-  out.setProducer("PreprintRadar + pdf-lib");
-  Deno.writeFileSync(outPath, await out.save());
+async function buildMerged(job: Job, entries: Entry[], subtitle: string) {
+  return await buildCollection({
+    title: job.title,
+    creator: `${APP_NAME} ${VERSION}`,
+    entries,
+    read(i) {
+      const it = job.items[i];
+      return it.state === "ready" && it.file ? Deno.readFileSync(it.file) : null;
+    },
+    failed(i, e) {
+      job.items[i].state = "failed";
+      job.items[i].note = "PDF 无法合并，已保留链接";
+      log(`Cannot merge ${job.items[i].uid}`, errMsg(e));
+    },
+    placeholders: (missing) => htmlDoc(placeholderHtml(missing)),
+    cover: async () =>
+      await htmlDoc(coverHtml(job.title, subtitle, entries)) ?? await textContents(job.title, subtitle, entries),
+  });
 }
 
-async function buildSeparate(job: Job, papers: Paper[], entries: Entry[], subtitle: string, folder: string) {
-  Deno.mkdirSync(folder, { recursive: true });
-  const width = Math.max(2, String(papers.length).length);
-  papers.forEach((p, i) => {
+async function buildSeparate(job: Job, entries: Entry[], subtitle: string, folder: string) {
+  for (const [i, entry] of entries.entries()) {
     const it = job.items[i];
     if (it.state !== "ready" || !it.file) {
-      entries[i].missing = true;
-      return;
+      entry.missing = true;
+      continue;
     }
-    const year = (p.published || p.updated).slice(0, 4);
-    const name = `${String(i + 1).padStart(width, "0")} ${
-      safeFilename(`${p.authors.length ? surname(p.authors[0]) + " " : ""}${year} - ${p.title}`, 100)
-    }.pdf`;
-    copyFileSync(it.file, join(folder, name));
-    entries[i].file = name;
-  });
-  const index = join(folder, "00 目录与摘要.pdf");
-  if (!(await printHtml(digestHtml(job.title, subtitle, entries), index))) {
-    Deno.writeFileSync(index, await (await textContents(job.title, subtitle, entries)).save());
+    let bytes: Uint8Array;
+    try {
+      bytes = Deno.readFileSync(it.file);
+      await loadPaperPdf(bytes);
+    } catch (e) {
+      it.state = "failed";
+      it.note = "PDF 无法读取，已保留链接";
+      entry.missing = true;
+      log(`Cannot read ${it.uid}`, errMsg(e));
+      continue;
+    }
+    const name = paperFilename(entry.paper, i, entries.length);
+    Deno.writeFileSync(join(folder, name), bytes, { createNew: true });
+    entry.file = name;
   }
+  const index = await buildDigest(job, entries, subtitle);
+  Deno.writeFileSync(join(folder, "00 目录与摘要.pdf"), index, { createNew: true });
 }
 
-async function buildDigest(job: Job, entries: Entry[], subtitle: string, outPath: string) {
-  if (!(await printHtml(digestHtml(job.title, subtitle, entries), outPath))) {
-    Deno.writeFileSync(outPath, await (await textContents(job.title, subtitle, entries)).save());
-  }
-}
-
-function uniquePath(dir: string, stem: string, suffix: string): string {
-  let path = join(dir, stem + suffix);
-  for (let n = 2; existsSync(path); n++) path = join(dir, `${stem} (${n})${suffix}`);
-  return path;
+async function buildDigest(job: Job, entries: Entry[], subtitle: string): Promise<Uint8Array> {
+  const doc = await htmlDoc(digestHtml(job.title, subtitle, entries)) ?? await textDigest(job.title, subtitle, entries);
+  return await doc.save();
 }
 
 async function runJob(job: Job, papers: Paper[]) {
@@ -371,22 +342,21 @@ async function runJob(job: Job, papers: Paper[]) {
   Deno.mkdirSync(s.exportDir, { recursive: true });
   const rec = db.recInfo(papers.map((p) => p.uid));
   const entries: Entry[] = papers.map((p) => ({ paper: p, matched: rec.get(p.uid)?.matched }));
-  const nA = papers.filter((p) => p.source === "arxiv").length;
   const stamp = stampLocal();
-  const subtitle = `${papers.length} 篇 · arXiv ${nA} · ChemRxiv ${papers.length - nA} · ${stamp.slice(0, 10)} ${
-    stamp.slice(11, 13)
-  }:${stamp.slice(13)} 生成`;
+  const subtitle = `${papers.length} 篇 · ${sourceSummary(papers)} · ${stamp.slice(0, 10)} ${stamp.slice(11, 13)}:${stamp.slice(13)} 生成`;
   const stem = `${stamp} ${safeFilename(job.title, 60)}`;
 
   if (job.mode === "merged") {
-    job.output = uniquePath(s.exportDir, stem, ".pdf");
-    await buildMerged(job, papers, entries, subtitle, job.output);
+    const bytes = await buildMerged(job, entries, subtitle);
+    job.output = writeUnique(s.exportDir, stem, ".pdf", bytes);
   } else if (job.mode === "separate") {
-    job.output = uniquePath(s.exportDir, stem, "");
-    await buildSeparate(job, papers, entries, subtitle, job.output);
+    const folder = createExportFolder(s.exportDir, stem);
+    await buildSeparate(job, entries, subtitle, folder);
+    job.output = folder;
   } else {
-    job.output = uniquePath(s.exportDir, stem, " 摘要.pdf");
-    await buildDigest(job, entries, subtitle, job.output);
+    const bytes = await buildDigest(job, entries, subtitle);
+    job.output = writeUnique(s.exportDir, stem, " 摘要.pdf", bytes);
+    for (const it of job.items) it.state = "ready";
   }
   const nMissing = job.mode === "digest" ? 0 : entries.filter((e) => e.missing).length;
   db.addExport({ mode: job.mode, title: job.title, n: papers.length, nMissing, path: job.output, status: "ok" });

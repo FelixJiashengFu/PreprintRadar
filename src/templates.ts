@@ -1,6 +1,6 @@
 /** HTML pages printed to PDF by headless Edge: merged-collection cover, placeholders, digests. */
 import { APP_NAME, VERSION } from "./meta.ts";
-import { escapeHtml, texToHtml } from "./render.ts";
+import { escapeHtml, externalUrl, texToHtml } from "./render.ts";
 import { SOURCES, sourceInfo, sourceName } from "./sources/registry.ts";
 import type { Paper } from "./types.ts";
 
@@ -20,7 +20,7 @@ const CSS = `
 @page { size: A4; margin: 16mm 16mm 17mm; }
 * { box-sizing: border-box; }
 html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-body { margin: 0; font: 10pt/1.55 Cambria, Georgia, "Times New Roman", "SimSun", "宋体", serif; color: #2a241d; }
+body { margin: 0; overflow-wrap: anywhere; font: 10pt/1.55 Cambria, Georgia, "Times New Roman", "SimSun", "宋体", serif; color: #2a241d; }
 a { color: #8e2820; text-decoration: none; }
 sub, sup { font-size: 72%; line-height: 0; }
 .brand { display: flex; align-items: center; gap: 2.4mm; color: #a8322a; font: 600 10.5pt/1 Cambria, "KaiTi", "楷体", serif; letter-spacing: .12em; }
@@ -62,7 +62,13 @@ footer { margin-top: 7mm; padding-top: 2.5mm; border-top: .2mm solid #cbbc9f; co
 .toolbar button { font: 600 10pt/1 Cambria, "KaiTi", "楷体", serif; letter-spacing: .08em; color: #fbf1e2; background: #a8322a; border: 0; border-radius: 1mm; padding: 1.8mm 3.5mm; cursor: pointer; }
 .toolbar button:hover { background: #8e2820; }
 @media print { .toolbar { display: none; } }
-@media screen { body { padding: 14mm 16mm 20mm; } }
+@media screen { body { padding: 14mm 16mm 20mm; max-width: 230mm; margin: 0 auto; } }
+@media screen and (max-width: 600px) {
+  body { padding: 1rem; }
+  .toolbar { position: static; justify-content: flex-end; margin-bottom: 1rem; }
+  .brief .entry, .digest .entry { grid-template-columns: 1.5rem minmax(0, 1fr); column-gap: .4rem; }
+  .abs { text-align: left; }
+}
 `;
 
 const LOGO = `<svg viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
@@ -83,17 +89,17 @@ function authorsText(p: Paper, max: number) {
 function lineHtml(e: Entry): string {
   const p = e.paper;
   const parts = [
-    `<span class="badge ${p.source}">${escapeHtml(sourceName(p.source))}</span>`,
+    `<span class="badge ${escapeHtml(p.source)}">${escapeHtml(sourceName(p.source))}</span>`,
     `<span>${escapeHtml(fmtDate(p.updated || p.published))}</span>`,
-    `<a href="${escapeHtml(p.url)}">${escapeHtml(idText(p))}</a>`,
+    `<a href="${escapeHtml(externalUrl(p.url))}">${escapeHtml(idText(p))}</a>`,
   ];
   if (p.source === "arxiv" && p.categories.length) parts.push(`<span>${escapeHtml(p.categories.slice(0, 3).join(" · "))}</span>`);
-  if (e.missing) parts.push(`<span class="warn">PDF 未包含 · <a href="${escapeHtml(p.pdfUrl)}">在浏览器中打开</a></span>`);
+  if (e.missing) parts.push(`<span class="warn">PDF 未包含 · <a href="${escapeHtml(externalUrl(p.pdfUrl))}">在浏览器中打开</a></span>`);
   return `<div class="line">${parts.join("")}</div>`;
 }
 
 function shell(title: string, body: string, cls = ""): string {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>` +
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title>` +
     `<style>${CSS}</style></head><body class="${cls}">${body}</body></html>`;
 }
 
@@ -119,7 +125,7 @@ export function placeholderHtml(entries: Entry[]): string {
     const abs = p.abstract.length > 2600 ? p.abstract.slice(0, 2600).replace(/\s+\S*$/, "") + " …" : p.abstract;
     const why = sourceInfo(p.source).pdf === "browser" ? `${sourceName(p.source)} 只允许在浏览器中下载 PDF。` : "下载没有成功。";
     return `<section class="ph"><div class="banner"><b>这篇文章的 PDF 没有包含在合集中。</b>${why}` +
-      `可在浏览器中打开：<a href="${escapeHtml(p.pdfUrl)}">${escapeHtml(p.pdfUrl)}</a></div>` +
+      `可在浏览器中打开：<a href="${escapeHtml(externalUrl(p.pdfUrl))}">${escapeHtml(p.pdfUrl)}</a></div>` +
       `<div class="t">${texToHtml(p.title)}</div><div class="au">${escapeHtml(authorsText(p, 25))}</div>` +
       lineHtml({ paper: p, matched }) + `<h3>摘要</h3><div class="abs">${texToHtml(abs, null, true)}</div></section>`;
   }).join("");
@@ -156,6 +162,8 @@ export interface BriefInput {
   /** how many papers the window held (items may be fewer, see `max`) */
   total: number;
   items: BriefItem[];
+  /** Source counts for the entire window, including items outside the display limit. */
+  distribution?: string;
 }
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
@@ -177,6 +185,15 @@ function excerpt(abs: string, n = BRIEF_EXCERPT): string {
   return texToHtml(`${body} …`, null, true);
 }
 
+export function sourceSummary(papers: Paper[]): string {
+  const counts = new Map<string, number>();
+  for (const p of papers) counts.set(p.source, (counts.get(p.source) ?? 0) + 1);
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([id, count]) => `${sourceName(id)} ${count}`)
+    .join(" · ");
+}
+
 /**
  * 每日简报 — one A4-friendly HTML page: a header with the day's counts, then the papers of the last
  * window with title, authors, badges, hit keywords and an abstract excerpt. Printed from any browser
@@ -184,23 +201,18 @@ function excerpt(abs: string, n = BRIEF_EXCERPT): string {
  */
 export function briefHtml(input: BriefInput): string {
   const n = input.items.length;
-  const bySource = new Map<string, number>();
-  for (const it of input.items) bySource.set(it.paper.source, (bySource.get(it.paper.source) ?? 0) + 1);
-  const dist = [...bySource.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .map(([id, count]) => `${escapeHtml(sourceName(id))} ${count}`)
-    .join(" · ");
+  const dist = escapeHtml(input.distribution ?? sourceSummary(input.items.map((it) => it.paper)));
 
   const rows = input.items.map((it, i) => {
     const p = it.paper;
     const line = [
-      `<span class="badge ${p.source}">${escapeHtml(sourceName(p.source))}</span>`,
+      `<span class="badge ${escapeHtml(p.source)}">${escapeHtml(sourceName(p.source))}</span>`,
       `<span>${escapeHtml(fmtDate(p.updated || p.published))}</span>`,
-      `<a href="${escapeHtml(p.url)}">${escapeHtml(idText(p))}</a>`,
+      `<a href="${escapeHtml(externalUrl(p.url))}">${escapeHtml(idText(p))}</a>`,
       it.score !== undefined ? `<span class="pg">相关度 ${Math.round(it.score)}</span>` : "",
     ].join("");
     return `<div class="entry"><div class="n">${i + 1}</div><div>` +
-      `<div class="t"><a href="${escapeHtml(p.url)}">${texToHtml(p.title)}</a></div>` +
+      `<div class="t"><a href="${escapeHtml(externalUrl(p.url))}">${texToHtml(p.title)}</a></div>` +
       `<div class="au">${escapeHtml(authorsText(p, 8))}</div>` +
       `<div class="line">${line}</div>` +
       (it.matched?.length ? `<div class="line kw">命中：${escapeHtml(it.matched.join("、"))}</div>` : "") +

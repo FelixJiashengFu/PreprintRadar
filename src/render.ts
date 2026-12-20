@@ -4,6 +4,16 @@ export function escapeHtml(s: string): string {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 }
 
+/** Only external web URLs belong in exported HTML and PDF annotations. */
+export function externalUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    return (u.protocol === "https:" || u.protocol === "http:") ? u.href : "";
+  } catch {
+    return "";
+  }
+}
+
 const SYMBOLS: Record<string, string> = {
   alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ε", varepsilon: "ε", zeta: "ζ", eta: "η", theta: "θ",
   vartheta: "ϑ", iota: "ι", kappa: "κ", lambda: "λ", mu: "μ", nu: "ν", xi: "ξ", pi: "π", rho: "ρ", sigma: "σ",
@@ -36,7 +46,8 @@ function matchBrace(s: string, open: number): number {
 }
 
 /** Inline TeX → HTML good enough for titles/abstracts: Greek, symbols, sub/superscripts. */
-function mathToHtml(m: string): string {
+function mathToHtml(m: string, depth = 0): string {
+  if (depth >= 20) return escapeHtml(m);
   let out = "";
   let i = 0;
   while (i < m.length) {
@@ -61,7 +72,7 @@ function mathToHtml(m: string): string {
         i++;
       }
       const tag = c === "_" ? "sub" : "sup";
-      out += `<${tag}>${mathToHtml(arg)}</${tag}>`;
+      out += `<${tag}>${mathToHtml(arg, depth + 1)}</${tag}>`;
     } else if (c === "{" || c === "}") {
       i++;
     } else if (c === "~") {
