@@ -9,6 +9,7 @@ import { type QNode, type TermNode, wrapBool as wrap } from "../query.ts";
 import { squash } from "../text.ts";
 import type { Paper } from "../types.ts";
 import type { ArxivProvider } from "./provider.ts";
+import { validDate, within } from "./metadata.ts";
 
 const API = "https://api.datacite.org/dois";
 const isoDay = (d: Date) => d.toISOString().slice(0, 10);
@@ -80,66 +81,83 @@ function buildQuery(ast: QNode | null, cats: string[], from?: Date, to?: Date): 
   return parts.join(" AND ");
 }
 
-const flipName = (name: string) => {
-  const m = name.match(/^([^,]+),\s*(.+)$/);
-  return squash(m ? `${m[2]} ${m[1]}` : name);
-};
+/** Both arXiv and Knowledge Commons can have missing or partly populated lists. */
+export function dataciteFields(a: X) {
+  const creators: X[] = Array.isArray(a.creators) ? a.creators : [];
+  const authors = creators.map((c) => {
+    if (c?.givenName && c.familyName) return squash(`${c.givenName} ${c.familyName}`);
+    const name = String(c?.name ?? "");
+    const m = name.match(/^([^,]+),\s*(.+)$/);
+    return squash(m ? `${m[2]} ${m[1]}` : name);
+  }).filter(Boolean);
+  const descriptions: X[] = Array.isArray(a.descriptions) ? a.descriptions : [];
+  const abstract = descriptions.find((x) => x?.descriptionType === "Abstract") ?? descriptions.find((x) => x?.description);
+  const subjects: X[] = Array.isArray(a.subjects) ? a.subjects.filter((s: X) => typeof s?.subject === "string") : [];
+  return { authors, abstract: squash(String(abstract?.description ?? "")), subjects };
+}
 
 export function dataciteToPaper(d: X): Paper | null {
   const a = d?.attributes ?? {};
-  const m = String(a.doi ?? d?.id ?? "").match(/arxiv\.(.+)$/i);
-  const title = squash(a.titles?.[0]?.title ?? "");
-  if (!m || !title) return null;
+  const m = String(a.doi ?? d?.id ?? "").match(/^10\.48550\/arxiv\.(\d{4}\.\d{4,5}|[\w.-]+\/\d{7})$/i);
+  const title = squash(String(a.titles?.[0]?.title ?? ""));
+  const when = validDate(a.created) ?? validDate(a.registered);
+  if (!m || !title || !when) return null;
   const extId = m[1];
-  const abstract = (a.descriptions ?? []).find((x: X) => x.descriptionType === "Abstract") ?? a.descriptions?.[0];
-  const when = a.created ?? a.registered ?? new Date().toISOString();
+  const { authors, abstract, subjects } = dataciteFields(a);
   return {
     uid: `arxiv:${extId}`,
     source: "arxiv",
     extId,
     version: 1,
     title,
-    authors: (a.creators ?? []).map((c: X) =>
-      c.givenName && c.familyName ? squash(`${c.givenName} ${c.familyName}`) : flipName(String(c.name ?? ""))
-    ).filter(Boolean),
-    abstract: squash(abstract?.description ?? ""),
+    authors,
+    abstract,
     published: when,
     updated: when,
-    categories: (a.subjects ?? [])
-      .filter((s: X) => s.subjectScheme === "arXiv")
-      .map((s: X) => String(s.subject).match(/\(([^()]+)\)\s*$/)?.[1])
-      .filter(Boolean),
+    categories: subjects
+      .filter((s) => /^arxiv$/i.test(s.subjectScheme))
+      .map((s) => String(s.subject).match(/(?:^|\()([\w.-]+)\)?\s*$/)?.[1])
+      .filter((c): c is string => !!c),
     doi: `10.48550/arXiv.${extId}`,
     url: `https://arxiv.org/abs/${extId}`,
     pdfUrl: `https://arxiv.org/pdf/${extId}`,
   };
 }
 
-async function query(q: string, page: number, size: number, sort: "date" | "relevance") {
+async function query(q: string, page: number, size: number, sort: "date" | "relevance", signal?: AbortSignal) {
   const params = new URLSearchParams({ "client-id": "arxiv.content", query: q, "page[size]": String(size), "page[number]": String(page + 1) });
   if (sort === "date") params.set("sort", "-created");
-  const j: X = await fetchJson(`${API}?${params}`, { timeoutMs: 30_000 });
+  const j: X = await fetchJson(`${API}?${params}`, { timeoutMs: 30_000, signal });
+  if (!Array.isArray(j?.data)) throw new Error("DataCite 返回了无法解析的数据");
   return {
-    total: Number(j?.meta?.total) || 0,
-    papers: ((j?.data ?? []) as X[]).map(dataciteToPaper).filter((p): p is Paper => p !== null),
+    total: Number(j.meta?.total) || j.data.length,
+    count: j.data.length,
+    papers: (j.data as X[]).map(dataciteToPaper).filter((p): p is Paper => p !== null),
   };
 }
 
 export const arxivViaDatacite: ArxivProvider = {
   async window(ast, cats, from, to, cap) {
     const q = buildQuery(ast, cats, from, to);
-    if (!q) return [];
+    if (!q || cap <= 0) return [];
     const out: Paper[] = [];
-    for (let page = 0; out.length < cap; page++) {
-      const r = await query(q, page, 100, "date");
-      out.push(...r.papers);
-      if (r.papers.length < 100 || out.length >= r.total) break;
+    const size = Math.min(100, cap);
+    for (let page = 0; page * size < cap; page++) {
+      const r = await query(q, page, size, "date");
+      for (const p of r.papers) {
+        if (!within(p.published, from, to)) continue;
+        if (cats.length && !p.categories.some((c) => cats.includes(c))) continue;
+        out.push(p);
+        if (out.length === cap) return out;
+      }
+      if (r.count < size || (page + 1) * size >= r.total) break;
     }
     return out;
   },
   async search(ast, o) {
     const q = buildQuery(ast, [], o.from);
     if (!q) return { total: 0, papers: [] };
-    return await query(q, o.page, o.size, o.sort);
+    const r = await query(q, o.page, o.size, o.sort, o.signal);
+    return { total: r.total, papers: r.papers.filter((p) => within(p.published, o.from)) };
   },
 };

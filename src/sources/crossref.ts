@@ -1,16 +1,16 @@
 /**
- * Every source except arXiv comes from the Crossref REST API. Each preprint server registers a DOI —
- * abstract included — for every posting within minutes, so one client covers them all; they differ
- * only in DOI prefix, DOI shape and where the PDF lives.
+ * Sources registered with Crossref share one REST client and differ in DOI prefix, DOI shape and
+ * where the PDF lives. Repositories registered with DataCite are delegated to repository.ts.
  *
  * ChemRxiv moved to Wiley's platform in 2026 (old API gone, site behind a Cloudflare challenge);
  * bioRxiv/medRxiv moved from DOI prefix 10.1101 to 10.64898 the same year.
  */
-import { fetchJson } from "../http.ts";
+import { fetchJson, waitFor } from "../http.ts";
 import type { QNode } from "../query.ts";
 import { htmlishToText, squash } from "../text.ts";
 import type { Paper, RepoSource, Source } from "../types.ts";
 import { isRepoSource, repoSearch, repoWindow } from "./repository.ts";
+import { validDate, webUrl, within } from "./metadata.ts";
 
 // deno-lint-ignore no-explicit-any
 type X = any;
@@ -191,20 +191,24 @@ export const DEFS: Record<CrossrefOnly, Def> = {
 
 function dateFromParts(d: X): string | null {
   const p = d?.["date-parts"]?.[0];
-  if (!Array.isArray(p) || !p[0]) return null;
-  return new Date(Date.UTC(p[0], (p[1] ?? 1) - 1, p[2] ?? 1)).toISOString();
+  if (!Array.isArray(p) || !p[0] || !p.every(Number.isInteger)) return null;
+  const [year, month = 1, day = 1] = p;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return date.toISOString();
 }
 
 export function crossrefToPaper(source: CrossrefOnly, it: X): Paper | null {
   const def = DEFS[source];
-  const doi = String(it.DOI ?? "");
+  const doi = String(it?.DOI ?? "").trim();
+  if (!def.prefixes.some((prefix) => doi.startsWith(prefix + "/")) || /[\s?#]/.test(doi)) return null;
   if (def.accept && !def.accept(doi)) return null;
   const id = def.ident(doi);
-  const title = htmlishToText(it.title?.[0] ?? "");
-  if (!id || !title) return null;
-  const when = it.created?.["date-time"] ?? dateFromParts(it.posted) ?? new Date().toISOString();
-  const links: string[] = (it.link ?? []).map((l: X) => String(l.URL ?? ""));
-  const landing = it.resource?.primary?.URL ?? `https://doi.org/${doi}`;
+  const title = htmlishToText(String(it.title?.[0] ?? ""));
+  const when = validDate(it.created?.["date-time"]) ?? dateFromParts(it.posted) ?? dateFromParts(it.created);
+  if (!id || !title || !when) return null;
+  const links: string[] = Array.isArray(it.link) ? it.link.map((l: X) => webUrl(l?.URL)).filter(Boolean) : [];
+  const landing = webUrl(it.resource?.primary?.URL) ?? `https://doi.org/${doi}`;
   const group = it["group-title"];
   return {
     uid: `${source}:${id.base}`,
@@ -212,60 +216,98 @@ export function crossrefToPaper(source: CrossrefOnly, it: X): Paper | null {
     extId: id.base,
     version: id.version,
     title,
-    authors: (it.author ?? [])
-      .map((a: X) => squash(a.name ?? [a.given, a.family].filter(Boolean).join(" ")))
+    authors: (Array.isArray(it.author) ? it.author : [])
+      .map((a: X) => squash(String(a?.name ?? [a?.given, a?.family].filter(Boolean).join(" "))))
       .filter(Boolean),
-    abstract: htmlishToText(it.abstract ?? ""),
+    abstract: htmlishToText(String(it.abstract ?? "")),
     published: when,
     updated: when,
-    categories: [...(it.subject ?? []), ...(def.groupIsSubject && group ? [String(group)] : [])],
+    categories: [...(Array.isArray(it.subject) ? it.subject.map(String) : []), ...(def.groupIsSubject && group ? [String(group)] : [])],
     doi,
     url: landing,
     pdfUrl: def.pdf(doi, id, links, landing),
-    license: it.license?.[0]?.URL,
+    license: webUrl(it.license?.[0]?.URL),
   };
 }
 
 function keepNewest(map: Map<string, Paper>, p: Paper) {
   const old = map.get(p.uid);
-  if (!old || p.version > old.version) map.set(p.uid, p);
+  if (!old || p.version > old.version || (p.version === old.version && Date.parse(p.updated) > Date.parse(old.updated))) {
+    map.set(p.uid, p);
+  }
 }
 
 const filterFor = (prefixes: string[], extra: string[]) =>
   [...prefixes.map((p) => `prefix:${p}`), "type:posted-content", ...extra].join(",");
 
 // sources sharing a prefix (bioRxiv/medRxiv, ESSOAr/Authorea) share one download per run
-const windowCache = new Map<string, { at: number; day: string; items: X[]; truncated: boolean }>();
+const windowCache = new Map<string, { at: number; day: string; endDay: string; items: X[]; truncated: boolean }>();
+const loading = new Map<string, {
+  pending: Promise<{ items: X[]; truncated: boolean }>;
+  controller: AbortController;
+  readers: number;
+}>();
 
-async function prefixWindow(prefixes: string[], day: string, cap: number, maxAgeMs: number) {
+async function fetchWorks(params: URLSearchParams, signal?: AbortSignal) {
+  const j: X = await fetchJson(`${API}?${params}`, { timeoutMs: 60_000, signal });
+  if (!Array.isArray(j?.message?.items)) throw new Error("Crossref 返回了无法解析的数据");
+  return { items: j.message.items as X[], total: Number(j.message["total-results"]), next: j.message["next-cursor"] };
+}
+
+async function prefixWindow(prefixes: string[], day: string, endDay: string, cap: number, maxAgeMs: number, signal?: AbortSignal) {
   const key = prefixes.join("+");
   const hit = windowCache.get(key);
-  if (hit && hit.day <= day && Date.now() - hit.at < maxAgeMs) return hit;
+  if (hit && hit.day <= day && hit.endDay === endDay && Date.now() - hit.at < maxAgeMs &&
+    (!hit.truncated || hit.items.length >= cap)) {
+    return { items: hit.items.slice(0, cap), truncated: hit.truncated || hit.items.length > cap };
+  }
+  // Interactive search starts all sources together. Keep one request per identical prefix window,
+  // with independent deadlines for its callers. Stop fetching when the last caller leaves.
+  const id = [key, day, endDay, cap].join("|");
+  let job = loading.get(id);
+  if (!job) {
+    const controller = new AbortController();
+    const pending = downloadWindow(prefixes, day, endDay, cap, controller.signal);
+    job = { pending, controller, readers: 0 };
+    loading.set(id, job);
+  }
+  job.readers++;
+  try {
+    return await waitFor(job.pending, signal);
+  } finally {
+    if (--job.readers === 0) {
+      loading.delete(id);
+      job.controller.abort();
+    }
+  }
+}
+
+async function downloadWindow(prefixes: string[], day: string, endDay: string, cap: number, signal: AbortSignal) {
   const items: X[] = [];
   let cursor = "*";
   let truncated = false;
   for (;;) {
+    const rows = Math.min(1000, cap - items.length);
     const params = new URLSearchParams({
-      filter: filterFor(prefixes, [`from-created-date:${day}`]),
-      rows: "1000",
+      filter: filterFor(prefixes, [`from-created-date:${day}`, `until-created-date:${endDay}`]),
+      rows: String(rows),
       cursor,
       select: SELECT,
       sort: "created",
       order: "desc",
     });
-    const j: X = await fetchJson(`${API}?${params}`, { timeoutMs: 60_000 });
-    const page: X[] = j?.message?.items ?? [];
-    items.push(...page);
-    const next = j?.message?.["next-cursor"];
-    if (page.length < 1000 || !next) break;
-    if (items.length >= cap) {
+    const { items: page, total, next } = await fetchWorks(params, signal);
+    items.push(...page.slice(0, rows));
+    if (items.length >= total) break;
+    if (!page.length || !next || items.length >= cap) {
+      if (!Number.isFinite(total) && page.length < rows) break;
       truncated = true;
       break;
     }
     cursor = next;
   }
-  const entry = { at: Date.now(), day, items, truncated };
-  windowCache.set(key, entry);
+  const entry = { at: Date.now(), day, endDay, items, truncated };
+  windowCache.set(prefixes.join("+"), entry);
   return entry;
 }
 
@@ -273,15 +315,19 @@ async function prefixWindow(prefixes: string[], day: string, cap: number, maxAge
 export async function crossrefWindow(
   source: CrossrefSource,
   since: Date,
-  opts: { cap?: number; maxAgeMs?: number } = {},
+  opts: { cap?: number; maxAgeMs?: number; until?: Date; signal?: AbortSignal } = {},
 ): Promise<{ papers: Paper[]; truncated: boolean }> {
+  opts.signal?.throwIfAborted();
   if (isRepoSource(source)) return await repoWindow(source, since, opts);
   const def = DEFS[source];
-  const { items, truncated } = await prefixWindow(def.prefixes, isoDay(since), opts.cap ?? 6000, opts.maxAgeMs ?? 600_000);
+  const until = opts.until ?? new Date();
+  const cap = opts.cap ?? 6000;
+  if (until < since || cap <= 0) return { papers: [], truncated: cap <= 0 };
+  const { items, truncated } = await prefixWindow(def.prefixes, isoDay(since), isoDay(until), cap, opts.maxAgeMs ?? 600_000, opts.signal);
   const byBase = new Map<string, Paper>();
   for (const it of items) {
     const p = crossrefToPaper(source, it);
-    if (p && Date.parse(p.published) >= since.getTime()) keepNewest(byBase, p);
+    if (p && within(p.published, since, until)) keepNewest(byBase, p);
   }
   return { papers: [...byBase.values()], truncated };
 }
@@ -290,7 +336,7 @@ export async function crossrefWindow(
 export async function crossrefSearch(
   source: CrossrefSource,
   query: string,
-  opts: { from?: Date; rows?: number; offset?: number; sort?: "relevance" | "date"; author?: boolean } = {},
+  opts: { from?: Date; rows?: number; offset?: number; sort?: "relevance" | "date"; author?: boolean; signal?: AbortSignal } = {},
   /** the parsed query, for sources that need their own query syntax (DataCite) */
   ast?: QNode,
 ): Promise<{ total: number; papers: Paper[] }> {
@@ -305,11 +351,11 @@ export async function crossrefSearch(
     order: "desc",
   });
   if (query) params.set(opts.author ? "query.author" : "query", query);
-  const j: X = await fetchJson(`${API}?${params}`, { timeoutMs: 60_000 });
+  const { items, total } = await fetchWorks(params, opts.signal);
   const map = new Map<string, Paper>();
-  for (const it of j?.message?.items ?? []) {
+  for (const it of items) {
     const p = crossrefToPaper(source, it);
-    if (p) keepNewest(map, p);
+    if (p && within(p.published, opts.from)) keepNewest(map, p);
   }
-  return { total: Number(j?.message?.["total-results"]) || 0, papers: [...map.values()] };
+  return { total: total || items.length, papers: [...map.values()] };
 }

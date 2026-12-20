@@ -25,11 +25,10 @@ export function computeNextRun(s: ScheduleSettings, lastStart: number | null, la
   if (lastStart === null) return 0;
   let next: number;
   if (s.scheduleMode === "daily") {
-    const [h, m] = s.dailyTime.split(":").map(Number);
     const d = new Date(now);
-    d.setHours(h, m, 0, 0);
-    const lastSlot = d.getTime() <= now ? d.getTime() : d.getTime() - 86_400_000;
-    next = lastStart < lastSlot ? lastSlot : lastSlot + 86_400_000;
+    const offset = localSlot(d, s.dailyTime) <= now ? 0 : -1;
+    const lastSlot = localSlot(d, s.dailyTime, offset);
+    next = lastStart < lastSlot ? lastSlot : localSlot(d, s.dailyTime, offset + 1);
   } else {
     next = lastStart + intervalMs(s);
   }
@@ -51,7 +50,7 @@ export function localDayKey(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-function briefSlot(now: Date, time: string, dayOffset = 0): number {
+function localSlot(now: Date, time: string, dayOffset = 0): number {
   const [h, m] = time.split(":").map(Number);
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, h, m, 0, 0).getTime();
 }
@@ -63,7 +62,7 @@ function briefSlot(now: Date, time: string, dayOffset = 0): number {
 export function computeNextBrief(s: BriefSchedule, lastBriefDay: string | null, now = Date.now()): number | null {
   if (!s.briefEnabled) return null;
   const d = new Date(now);
-  if (lastBriefDay === localDayKey(d)) return briefSlot(d, s.briefTime, 1);
-  const slot = briefSlot(d, s.briefTime);
+  if (lastBriefDay === localDayKey(d)) return localSlot(d, s.briefTime, 1);
+  const slot = localSlot(d, s.briefTime);
   return now < slot ? slot : 0;
 }

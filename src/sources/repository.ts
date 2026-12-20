@@ -9,7 +9,8 @@ import { fetchJson } from "../http.ts";
 import type { QNode } from "../query.ts";
 import { squash } from "../text.ts";
 import type { Paper, RepoSource, Source } from "../types.ts";
-import { toDatacite } from "./datacite.ts";
+import { dataciteFields, toDatacite } from "./datacite.ts";
+import { validDate, webUrl, within } from "./metadata.ts";
 
 // deno-lint-ignore no-explicit-any
 type X = any;
@@ -43,60 +44,58 @@ export const TEXT_TYPES = new Set([
   "Standard",
 ]);
 
-const flipName = (name: string) => {
-  const m = name.match(/^([^,]+),\s*(.+)$/);
-  return squash(m ? `${m[2]} ${m[1]}` : name);
-};
+// Filter before pagination: otherwise syllabi and datasets can consume the whole first page.
+const TEXT_FILTER = `types.resourceTypeGeneral:(${[...TEXT_TYPES].join(" OR ")})`;
 
 export function repoToPaper(source: RepoSource, d: X): Paper | null {
   const a = d?.attributes ?? {};
   const doi = String(a.doi ?? d?.id ?? "").toLowerCase();
   const repo = REPOS[source];
-  if (!doi.startsWith(`${repo.prefix}/`)) return null;
+  if (!doi.startsWith(`${repo.prefix}/`) || /[\s?#]/.test(doi)) return null;
   if (!TEXT_TYPES.has(String(a.types?.resourceTypeGeneral ?? ""))) return null;
-  const title = squash(a.titles?.[0]?.title ?? "");
-  if (!title) return null;
+  const title = squash(String(a.titles?.[0]?.title ?? ""));
+  const when = validDate(a.created) ?? validDate(a.registered);
+  if (!title || !when) return null;
   const extId = doi.slice(repo.prefix.length + 1);
-  const abstract = (a.descriptions ?? []).find((x: X) => x.descriptionType === "Abstract") ?? a.descriptions?.[0];
-  const when = a.created ?? a.registered ?? new Date().toISOString();
-  const landing = a.url || repo.landing(doi);
+  const { authors, abstract, subjects } = dataciteFields(a);
+  const landing = webUrl(a.url) ?? repo.landing(doi);
   return {
     uid: `${source}:${extId}`,
     source,
     extId,
     version: Number(a.version) || 1,
     title,
-    authors: (a.creators ?? []).map((c: X) =>
-      c.givenName && c.familyName ? squash(`${c.givenName} ${c.familyName}`) : flipName(String(c.name ?? ""))
-    ).filter(Boolean),
-    abstract: squash(abstract?.description ?? ""),
+    authors,
+    abstract,
     published: when,
-    updated: a.updated ?? when,
-    categories: (a.subjects ?? []).map((s: X) => squash(String(s.subject ?? ""))).filter(Boolean).slice(0, 6),
+    updated: validDate(a.updated) ?? when,
+    categories: subjects.map((s) => squash(s.subject)).filter(Boolean).slice(0, 6),
     doi,
     url: landing,
     pdfUrl: landing,
-    license: a.rightsList?.[0]?.rightsUri,
+    license: webUrl(a.rightsList?.[0]?.rightsUri),
   };
 }
 
-/** The same work is sometimes deposited twice under two DOIs; keep the newer record of each title. */
+/** Match both title and author list so unrelated papers called "Introduction" are never merged. */
 function dedupe(papers: Paper[]): Paper[] {
   const byTitle = new Map<string, Paper>();
   for (const p of papers) {
-    const key = p.title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const title = p.title.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const key = p.authors.length && title ? JSON.stringify([title, p.authors.map((a) => a.toLowerCase())]) : p.uid;
     const old = byTitle.get(key);
-    if (!old || p.published > old.published) byTitle.set(key, p);
+    if (!old || Date.parse(p.published) > Date.parse(old.published)) byTitle.set(key, p);
   }
   return [...byTitle.values()];
 }
 
-async function page(source: RepoSource, q: string | null, n: number, size: number, sort: "date" | "relevance") {
+async function page(source: RepoSource, q: string | null, n: number, size: number, sort: "date" | "relevance", signal?: AbortSignal) {
   const params = new URLSearchParams({ prefix: REPOS[source].prefix, "page[size]": String(size), "page[number]": String(n + 1) });
-  if (q) params.set("query", q);
+  params.set("query", q ? `${q} AND ${TEXT_FILTER}` : TEXT_FILTER);
   if (sort === "date") params.set("sort", "-created");
-  const j: X = await fetchJson(`${API}?${params}`, { timeoutMs: 30_000 });
-  const data: X[] = j?.data ?? [];
+  const j: X = await fetchJson(`${API}?${params}`, { timeoutMs: 30_000, signal });
+  if (!Array.isArray(j?.data)) throw new Error("DataCite 返回了无法解析的数据");
+  const data: X[] = j.data;
   return {
     total: Number(j?.meta?.total) || 0,
     count: data.length,
@@ -108,27 +107,26 @@ async function page(source: RepoSource, q: string | null, n: number, size: numbe
 export async function repoWindow(
   source: RepoSource,
   since: Date,
-  opts: { cap?: number } = {},
+  opts: { cap?: number; until?: Date; signal?: AbortSignal } = {},
 ): Promise<{ papers: Paper[]; truncated: boolean }> {
-  const cap = opts.cap ?? 6000, size = 1000, out: Paper[] = [];
+  const cap = opts.cap ?? 6000, size = Math.min(1000, cap), out: Paper[] = [];
+  const until = opts.until ?? new Date();
+  if (until < since || cap <= 0) return { papers: [], truncated: cap <= 0 };
   let truncated = false;
   for (let n = 0; ; n++) {
-    const r = await page(source, `created:[${isoDay(since)} TO *]`, n, size, "date");
-    out.push(...r.papers);
-    if (r.count < size || (n + 1) * size >= r.total) break;
-    if ((n + 1) * size >= cap) {
-      truncated = true;
-      break;
-    }
+    const r = await page(source, `created:[${isoDay(since)} TO ${isoDay(until)}]`, n, size, "date", opts.signal);
+    out.push(...r.papers.slice(0, cap - n * size));
+    truncated = r.total > cap;
+    if (r.count < size || (n + 1) * size >= Math.min(r.total, cap)) break;
   }
-  return { papers: dedupe(out.filter((p) => Date.parse(p.published) >= since.getTime())), truncated };
+  return { papers: dedupe(out.filter((p) => within(p.published, since, until))), truncated };
 }
 
 /** Keyword search through DataCite's query string; the local evaluator still decides what matches. */
 export async function repoSearch(
   source: RepoSource,
   ast: QNode | null,
-  opts: { from?: Date; rows?: number; offset?: number; sort?: "relevance" | "date"; author?: boolean } = {},
+  opts: { from?: Date; rows?: number; offset?: number; sort?: "relevance" | "date"; author?: boolean; signal?: AbortSignal } = {},
 ): Promise<{ total: number; papers: Paper[] }> {
   const parts: string[] = [];
   const q = toDatacite(ast);
@@ -136,6 +134,6 @@ export async function repoSearch(
   if (opts.from) parts.push(`created:[${isoDay(opts.from)} TO *]`);
   if (!parts.length) return { total: 0, papers: [] };
   const rows = opts.rows ?? 25;
-  const r = await page(source, parts.join(" AND "), Math.floor((opts.offset ?? 0) / rows), rows, opts.sort === "date" ? "date" : "relevance");
-  return { total: r.total, papers: dedupe(r.papers) };
+  const r = await page(source, parts.join(" AND "), Math.floor((opts.offset ?? 0) / rows), rows, opts.sort ?? "relevance", opts.signal);
+  return { total: r.total, papers: dedupe(r.papers.filter((p) => within(p.published, opts.from))) };
 }

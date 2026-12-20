@@ -26,7 +26,7 @@ type Tok =
   | { k: "lp" }
   | { k: "rp" }
   | { k: "and" }
-  | { k: "or" }
+  | { k: "or"; explicit?: boolean }
   | { k: "not" }
   | { k: "field"; field: Field }
   | { k: "term"; text: string; phrase: boolean; prefix: boolean };
@@ -44,6 +44,7 @@ const QUOTES = new Set(['"', "“", "”"]);
 const BREAK = /[\s(),;|&"“”]/;
 
 function tokenize(src: string): Tok[] {
+  if (src.length > 2000) throw new QueryError("关键词最多 2000 个字符");
   const s = src.normalize("NFKC");
   const toks: Tok[] = [];
   const pushOr = () => {
@@ -53,7 +54,7 @@ function tokenize(src: string): Tok[] {
   while (i < s.length) {
     const c = s[i];
     if (c === "\n" || c === "," || c === ";" || c === "|") {
-      pushOr();
+      if (c !== "\n" || !["and", "lp", "field", "not"].includes(toks.at(-1)?.k ?? "")) pushOr();
       i++;
     } else if (/\s/.test(c)) {
       i++;
@@ -69,12 +70,14 @@ function tokenize(src: string): Tok[] {
     } else if (QUOTES.has(c)) {
       let j = i + 1;
       while (j < s.length && !QUOTES.has(s[j])) j++;
+      if (j === s.length) throw new QueryError("短语缺少结束引号");
       const text = s.slice(i + 1, j).trim().replace(/\s+/g, " ");
       i = j + 1;
       const prefix = s[i] === "*";
       if (prefix) i++;
-      if (text) toks.push({ k: "term", text: text.replace(/\*$/, ""), phrase: true, prefix: prefix || text.endsWith("*") });
-    } else if ((c === "-" || c === "!") && i + 1 < s.length && !BREAK.test(s[i + 1])) {
+      if (!text.replace(/\*+$/, "")) throw new QueryError("引号中需要关键词");
+      toks.push({ k: "term", text: text.replace(/\*+$/, ""), phrase: true, prefix: prefix || text.endsWith("*") });
+    } else if ((c === "-" || c === "!") && i + 1 < s.length && (!BREAK.test(s[i + 1]) || QUOTES.has(s[i + 1]) || s[i + 1] === "(")) {
       toks.push({ k: "not" });
       i++;
     } else {
@@ -82,17 +85,23 @@ function tokenize(src: string): Tok[] {
       while (j < s.length && !BREAK.test(s[j])) j++;
       const word = s.slice(i, j);
       i = j;
-      if (word === "AND") toks.push({ k: "and" });
-      else if (word === "OR") toks.push({ k: "or" });
+      if (word === "AND" || word === "OR") {
+        const prev = toks.at(-1);
+        if (prev?.k === "or" && !prev.explicit) toks.pop();
+        if (!toks.length || !["term", "rp"].includes(toks[toks.length - 1].k)) throw new QueryError(word + " 前需要关键词");
+        toks.push(word === "AND" ? { k: "and" } : { k: "or", explicit: true });
+      }
       else if (word === "NOT") toks.push({ k: "not" });
       else {
         const m = word.match(/^([a-z]+):(.*)$/i);
-        if (m && FIELDS[m[1].toLowerCase()]) {
+        if (m && Object.hasOwn(FIELDS, m[1].toLowerCase())) {
           toks.push({ k: "field", field: FIELDS[m[1].toLowerCase()] });
+          if (/^\*+$/.test(m[2])) throw new QueryError("星号前需要关键词");
           if (m[2]) toks.push({ k: "term", text: m[2].replace(/\*$/, ""), phrase: false, prefix: m[2].endsWith("*") });
         } else {
           const text = word.replace(/\*+$/, "");
-          if (text) toks.push({ k: "term", text, phrase: false, prefix: word.endsWith("*") });
+          if (!text) throw new QueryError("星号前需要关键词");
+          toks.push({ k: "term", text, phrase: false, prefix: word.endsWith("*") });
         }
       }
     }
@@ -119,13 +128,16 @@ export function withField(node: QNode, field: Field): QNode {
 export function parseQuery(src: string): QNode | null {
   const toks = tokenize(src ?? "");
   let pos = 0;
+  let depth = 0;
 
   function parseOr(): QNode | null {
     const kids: QNode[] = [];
     while (pos < toks.length) {
       const n = parseAnd();
       if (n) kids.push(n);
-      if (toks[pos]?.k === "or") {
+      const separator = toks[pos];
+      if (separator?.k === "or") {
+        if (separator.explicit && (!toks[pos + 1] || toks[pos + 1].k === "rp")) throw new QueryError("OR 后需要关键词");
         pos++;
         continue;
       }
@@ -141,6 +153,7 @@ export function parseQuery(src: string): QNode | null {
       const tk = toks[pos];
       if (tk.k === "or" || tk.k === "rp") break;
       if (tk.k === "and") {
+        if (!kids.length || !["lp", "not", "field", "term"].includes(toks[pos + 1]?.k)) throw new QueryError("AND 两侧需要关键词");
         pos++;
         continue;
       }
@@ -152,10 +165,20 @@ export function parseQuery(src: string): QNode | null {
   }
 
   function parseUnary(): QNode | null {
+    if (++depth > 64) throw new QueryError("表达式嵌套太深，请简化括号或限定词");
+    try {
+      return parseOperand();
+    } finally {
+      depth--;
+    }
+  }
+
+  function parseOperand(): QNode | null {
     if (toks[pos]?.k === "not") {
       pos++;
       const kid = parseUnary();
-      return kid ? { t: "not", kid } : null;
+      if (!kid) throw new QueryError("排除符后需要关键词");
+      return { t: "not", kid };
     }
     return parsePrimary();
   }
@@ -167,12 +190,14 @@ export function parseQuery(src: string): QNode | null {
       case "lp": {
         const n = parseOr();
         if (toks[pos]?.k !== "rp") throw new QueryError("括号不匹配：缺少右括号 )");
+        if (!n) throw new QueryError("括号中需要关键词");
         pos++;
         return n;
       }
       case "field": {
         const n = parseUnary();
-        return n ? withField(n, tk.field) : null;
+        if (!n) throw new QueryError("字段限定符后需要关键词");
+        return withField(n, tk.field);
       }
       case "term":
         return { t: "term", text: tk.text, phrase: tk.phrase, field: "all", prefix: tk.prefix };
@@ -216,16 +241,17 @@ export function normalizeText(s: string): string {
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const WORD = "[\\p{L}\\p{N}]";
+// Han text does not generally use spaces between words. Keep word boundaries for Latin identifiers.
+const WORD = "(?:(?!\\p{Script=Han})[\\p{L}\\p{N}])";
 
 /** "machine learning" also matches "machine-learning"; plurals match; "catal*" is a prefix. */
 export function termPattern(text: string, prefix: boolean): string | null {
   const norm = normalizeText(text).trim();
   const words = norm.split(/[\s-]+/).filter(Boolean).map(escapeRe);
   if (!words.length) return null;
-  const lead = /^[\p{L}\p{N}]/u.test(norm) ? `(?<!${WORD})` : "";
+  const lead = /^(?!\p{Script=Han})[\p{L}\p{N}]/u.test(norm) ? `(?<!${WORD})` : "";
   const tail = prefix ? `${WORD}*` : "(?:s|es|'s)?";
-  const trail = prefix || /[\p{L}\p{N}]$/u.test(norm) ? `(?!${WORD})` : "";
+  const trail = prefix || /(?!\p{Script=Han})[\p{L}\p{N}]$/u.test(norm) ? `(?!${WORD})` : "";
   return lead + words.join("[\\s\\-]*") + tail + trail;
 }
 
