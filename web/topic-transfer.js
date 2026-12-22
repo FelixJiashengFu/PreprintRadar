@@ -1,3 +1,16 @@
+/** Native WebKit delegates text exports to NSSavePanel. Browsers use a temporary object URL. */
+export function saveText(name, text, mime) {
+  const handler = globalThis.webkit?.messageHandlers?.saveRadarFile;
+  if (handler) return handler.postMessage({ name, text });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type: mime + ";charset=utf-8" }));
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+}
+
 /** A local, portable copy of subscriptions. No machine paths, browsing history or PDFs. */
 export function mountTopicTransfer({ api, toast, refresh }) {
   const host = document.querySelector("#topic-transfer");
@@ -23,11 +36,7 @@ export function mountTopicTransfer({ api, toast, refresh }) {
         enabled,
       }));
       const data = JSON.stringify({ format: "PreprintRadar/topics", version: 1, topics }, null, 2);
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(new Blob([data], { type: "application/json" }));
-      a.download = "PreprintRadar-topics-" + new Date().toISOString().slice(0, 10) + ".json";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+      await saveText("PreprintRadar-topics-" + new Date().toISOString().slice(0, 10) + ".json", data, "application/json");
     } catch (e) {
       toast(e.message, true);
     }

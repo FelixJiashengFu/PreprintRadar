@@ -1,7 +1,7 @@
 // 预印本雷达 — UI. Talks to the local server (src/server.ts); no build step.
 // deno-lint-ignore-file no-window no-window-prefix -- browser code: `window` is right here
 import { citationText, filterSaved, latestRevision, mergeSearch, publicLink } from "./library.js";
-import { mountTopicTransfer } from "./topic-transfer.js";
+import { mountTopicTransfer, saveText } from "./topic-transfer.js";
 
 // ---------------------------------------------------------------- helpers
 
@@ -692,13 +692,7 @@ function reviewSelection() {
 function downloadCitations(format) {
   const text = citationText([...state.selection.values()], format, srcName);
   const mime = format === "ris" ? "application/x-research-info-systems" : "application/x-bibtex";
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(new Blob([text], { type: mime + ";charset=utf-8" }));
-  a.download = `PreprintRadar-${fmtDate(Date.now())}.${format}`;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+  return saveText(`PreprintRadar-${fmtDate(Date.now())}.${format}`, text, mime);
 }
 
 function clearSelection() {
@@ -852,7 +846,7 @@ function batchHtml({ run, papers }) {
   state.batches.set(run.id, papers.map((p) => p.uid));
   const unread = papers.filter((p) => !p.read).length;
   return `<section class="batch"><div class="batch-head"><h2>${fmtWhen(Date.parse(run.startedAt))}</h2>` +
-    `<span class="muted"><span>${TRIGGER[run.trigger] ?? ""}</span> · <span>共 ${papers.length} 篇</span>${unread ? ` · <span>${unread} 篇未读</span>` : ""}</span>` +
+    `<span class="muted"><span>${run.trigger === "tray" && state.app?.platform === "darwin" ? "从菜单栏推荐" : TRIGGER[run.trigger] ?? ""}</span> · <span>共 ${papers.length} 篇</span>${unread ? ` · <span>${unread} 篇未读</span>` : ""}</span>` +
     `<div class="tools"><button class="btn small ghost" data-act="batch-select" data-run="${run.id}">全选本批</button>` +
     `<div class="menu-wrap split"><button class="btn small" data-act="batch-export" data-run="${run.id}" title="目录 + 全文，带书签">` +
     `${I("download")}导出本批PDF</button><button class="btn small" data-act="batch-menu" data-run="${run.id}">${I("chev")}</button></div>` +
@@ -1379,6 +1373,7 @@ function renderNext() {
 function renderSettings() {
   const a = state.app;
   const s = a.settings;
+  const mac = a.platform === "darwin";
   const sel = (id, opts, cur) =>
     `<select id="${id}">${opts.map(([v, l]) => `<option value="${v}" ${cur === v ? "selected" : ""}>${l}</option>`).join("")}</select>`;
   const sw = (id, on, extra = "") => `<label class="switch"><input type="checkbox" id="${id}" ${on ? "checked" : ""} ${extra}><span></span></label>`;
@@ -1402,7 +1397,7 @@ function renderSettings() {
     ${
     field(
       "每天生成一份",
-      "把上一次简报之后的新推荐整理成一页 HTML，存进导出文件夹；用浏览器打开后按 Ctrl+P 就能存成 PDF",
+      `将新推荐整理成 HTML，存进导出文件夹。用浏览器打开后按 ${mac ? "⌘P" : "Ctrl+P"} 存成 PDF`,
       sw("s-brief", s.briefEnabled !== false),
     )
   }
@@ -1458,16 +1453,17 @@ function renderSettings() {
   }
   </div>
   <div class="section"><h2>通知与启动</h2>
-    ${field("桌面通知", "自动推荐出新文章时弹出 Windows 通知", `${sw("s-notify", s.notify)}<button class="btn small" data-act="notify-test">${I("bell")}发送测试通知</button>`)}
+    ${field("桌面通知", mac ? "有新推荐时通过 macOS 通知。首次使用时请允许通知" : "自动推荐出新文章时弹出 Windows 通知", `${sw("s-notify", s.notify)}<button class="btn small" data-act="notify-test">${I("bell")}发送测试通知</button>`)}
     ${
     field(
-      "开机自动启动",
-      a.compiled ? "登录 Windows 后在托盘里后台运行，按时推荐" : "需要用打包好的 PreprintRadar.exe 运行",
+      mac ? "登录时启动" : "开机自动启动",
+      mac ? (a.compiled ? "登录 Mac 后自动启动，关闭窗口后仍可从菜单栏打开" : "请使用打包好的 Mac App") :
+        a.compiled ? "登录 Windows 后在托盘里后台运行，按时推荐" : "需要用打包好的 PreprintRadar.exe 运行",
       sw("s-autostart", s.autostart, a.compiled ? "" : "disabled"),
     )
   }
     ${
-    field(
+    mac ? field("主窗口", "关闭窗口后继续在菜单栏运行。按 ⌘Q 完全退出", "⌘1–5 切换页面 · ⌘, 设置") : field(
       "主窗口",
       "关闭窗口后程序仍在托盘里继续运行；托盘菜单里可以退出",
       sel("s-browser", [["edge", "Edge 应用窗口"], ["chrome", "Chrome 应用窗口"], ["default", "默认浏览器标签页"]], s.uiBrowser),
@@ -1495,7 +1491,7 @@ function renderSettings() {
     field(
       "网页版的限制",
       "只在本页开着时定时推荐；导出时只有 arXiv 的全文能直接打包进 PDF，其他平台给出链接",
-      `${link(a.links.download, "下载 Windows 桌面版")}（后台定时推荐 · 所有平台的 PDF 自动下载 · 系统通知）`,
+      `${link(a.links.download, "下载 Mac 或 Windows 桌面版")}（后台定时推荐 · 全文下载与补录 · 系统通知）`,
     )
   }
     ${field("版本", "", `预印本雷达 v${esc(a.version)} · ${link(a.links.repo, "GitHub 源代码")}`)}
@@ -1506,7 +1502,7 @@ function renderSettings() {
     ${
     field(
       "自动推荐",
-      WEB ? "本页开着时按下面的频率自动抓取、筛选；关掉页面后，下次打开会自动补上错过的推荐" : "程序开着（包括只在托盘里）时，按下面的频率自动抓取、筛选并通知你",
+      WEB ? "本页开着时按下面的频率自动抓取、筛选；关掉页面后，下次打开会自动补上错过的推荐" : "程序在后台运行时也会按下面的频率自动检索、筛选并通知你",
       sw("s-enabled", s.scheduleEnabled),
     )
   }
@@ -1552,6 +1548,7 @@ function renderSettings() {
     "notify-test": async () => {
       const r = await api("/api/notify-test", { method: "POST" });
       if (WEB) toast(r.ok ? "已发送测试通知" : "浏览器没有允许通知", !r.ok);
+      else if (mac) toast(r.ok ? "已请求发送测试通知" : "请检查系统设置 → 通知 → 预印本雷达", !r.ok);
       else toast(r.ok ? "已发送测试通知，看看屏幕右下角" : "通知发送失败，请检查 Windows 的通知设置", !r.ok);
     },
     save: async () => {
@@ -1575,7 +1572,7 @@ function renderSettings() {
           briefTime: $("#s-brieftime").value,
           openBrowserForBlocked: $("#s-openbrowser").checked,
           autostart: $("#s-autostart").checked,
-          uiBrowser: $("#s-browser").value,
+          uiBrowser: $("#s-browser")?.value ?? s.uiBrowser,
         });
       }
       const r = await api("/api/settings", { method: "PUT", body });

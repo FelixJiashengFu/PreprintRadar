@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>io.github.felixjiashengfu.PreprintRadar</string>
+  <key>CFBundleName</key><string>PreprintRadar</string>
+  <key>CFBundleDisplayName</key><string>预印本雷达</string>
+  <key>CFBundleExecutable</key><string>PreprintRadar</string>
+  <key>CFBundleIconFile</key><string>Radar</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>@VERSION@</string>
+  <key>CFBundleVersion</key><string>@VERSION@</string>
+  <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>NSDocumentsFolderUsageDescription</key><string>将每日简报和导出的论文保存到你指定的文件夹。</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>在导出论文时查找你用浏览器下载的对应 PDF。</string>
+</dict>
+</plist>

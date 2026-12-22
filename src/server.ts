@@ -125,7 +125,7 @@ function appState() {
     dataDir: DATA_DIR,
     logPath: LOG_PATH,
     compiled: isCompiled(),
-    settings: s,
+    settings: { ...s, autostart: autostartEnabled() },
     autostart: autostartEnabled(),
     nextRunAt: getNextRunAt(),
     running: isRunning(),
@@ -148,6 +148,7 @@ function trayState() {
   else if (next) tooltip += ` · 下次 ${fmtWhen(next)}`;
   if (unread) tooltip += ` · ${unread} 篇未读`;
   return {
+    unread,
     tooltip: tooltip.slice(0, 63),
     running: isRunning(),
     labels: {
