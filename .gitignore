@@ -6,3 +6,6 @@ site/
 .claude/
 *.log
 .dev-live-check.ts
+
+.DS_Store
+._*

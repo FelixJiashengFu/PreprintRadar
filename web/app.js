@@ -23,6 +23,7 @@ async function api(path, { method = "GET", body, raw } = {}) {
     }
   }
   const headers = { "X-Radar": "1" };
+  if (window.radarSession) headers["X-Radar-Session"] = window.radarSession;
   if (body !== undefined && !raw) headers["Content-Type"] = "application/json";
   const res = await fetch(path, {
     method,

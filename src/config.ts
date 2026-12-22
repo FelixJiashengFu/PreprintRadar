@@ -9,7 +9,8 @@ export { intervalMs, MIN_INTERVAL_MINUTES } from "./schedule.ts";
 export const DEFAULT_PORT = 8765;
 
 export const HOME = Deno.env.get("USERPROFILE") ?? Deno.env.get("HOME") ?? ".";
-const LOCAL_APPDATA = Deno.env.get("LOCALAPPDATA") ?? join(HOME, "AppData", "Local");
+const LOCAL_APPDATA = Deno.build.os === "darwin" ? join(HOME, "Library", "Application Support") :
+  Deno.env.get("LOCALAPPDATA") ?? join(HOME, "AppData", "Local");
 /** --data=<dir> or PREPRINT_RADAR_HOME keeps data elsewhere (development, tests, a portable install). */
 export const DATA_DIR = Deno.args.find((a) => a.startsWith("--data="))?.slice(7) ||
   Deno.env.get("PREPRINT_RADAR_HOME") || join(LOCAL_APPDATA, APP_ID);

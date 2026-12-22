@@ -1,4 +1,6 @@
-/** Windows integration: processes, PowerShell, browser windows, toasts, folders, autostart. */
+/** Desktop integration. The macOS bundle delegates UI operations to AppKit over stdio. */
+import { loginEnabled, macHost, nativeRequest } from "./macos.ts";
+const mac = Deno.build.os === "darwin";
 import { spawn } from "node:child_process";
 import { Buffer } from "node:buffer";
 import { existsSync, statSync } from "node:fs";
@@ -72,18 +74,22 @@ function launch(cmd: string, args: string[], raw = false) {
 
 export function openUrl(url: string) {
   if (!/^https?:\/\//i.test(url)) throw new Error("只能打开 http(s) 链接");
+  if (mac) return launch("/usr/bin/open", [url]);
   launch("rundll32.exe", ["url.dll,FileProtocolHandler", url]);
 }
 
 export function openPath(path: string) {
+  if (mac) return launch("/usr/bin/open", [path]);
   launch("explorer.exe", [path]);
 }
 
 export function revealPath(path: string) {
+  if (mac) return launch("/usr/bin/open", ["-R", path]);
   launch("explorer.exe", [`/select,"${path.replace(/"/g, "")}"`], true);
 }
 
 export function findBrowser(kind: "edge" | "chrome"): string | null {
+  if (mac) return null;
   const pf = Deno.env.get("ProgramFiles") ?? "C:\\Program Files";
   const pf86 = Deno.env.get("ProgramFiles(x86)") ?? "C:\\Program Files (x86)";
   const local = Deno.env.get("LOCALAPPDATA") ?? "";
@@ -99,6 +105,10 @@ export function findBrowser(kind: "edge" | "chrome"): string | null {
 
 /** The main window: an app-mode browser window (no tabs or address bar). */
 export function openAppWindow(url: string, pref: "edge" | "chrome" | "default") {
+  if (macHost) {
+    void nativeRequest("window", { route: new URL(url).hash.slice(2) });
+    return;
+  }
   const exe = pref === "default" ? null : findBrowser(pref) ?? findBrowser(pref === "edge" ? "chrome" : "edge");
   if (!exe) return openUrl(url);
   launch(exe, [`--app=${url}`, "--window-size=1380,920"]);
@@ -109,6 +119,7 @@ let printChain: Promise<unknown> = Promise.resolve();
 /** HTML file → PDF with headless Edge (or Chrome). One print at a time: they share a profile dir. */
 export function htmlToPdf(htmlPath: string, pdfPath: string): Promise<boolean> {
   const task = printChain.then(async () => {
+    if (macHost) return await nativeRequest("print", { htmlPath, pdfPath }) === true;
     const exe = findBrowser("edge") ?? findBrowser("chrome");
     if (!exe) return false;
     try {
@@ -134,6 +145,7 @@ export function htmlToPdf(htmlPath: string, pdfPath: string): Promise<boolean> {
 }
 
 export async function knownFolders(): Promise<{ documents?: string; downloads?: string }> {
+  if (mac) return {};
   const r = await powershell(
     "[Environment]::GetFolderPath('MyDocuments'); (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path",
     20_000,
@@ -143,6 +155,10 @@ export async function knownFolders(): Promise<{ documents?: string; downloads?: 
 }
 
 export async function pickFolder(initial: string, title: string): Promise<string | null> {
+  if (mac) {
+    const picked = await nativeRequest("folder", { initial, title }, 600_000);
+    return typeof picked === "string" ? picked : null;
+  }
   const r = await powershell(
     `Add-Type -AssemblyName System.Windows.Forms
 $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; Width = 1; Height = 1; StartPosition = 'CenterScreen' }
@@ -179,6 +195,7 @@ const xmlEsc = (s: string) =>
 
 /** Show a toast; true once Windows has it in the notification centre (checked, since Show() never complains). */
 export async function showToast(title: string, body: string, url: string, iconPng: string): Promise<boolean> {
+  if (mac) return await nativeRequest("notify", { title, body, route: new URL(url).hash.slice(2) }) === true;
   aumid ??= registerAumid(iconPng);
   const xml = `<toast activationType="protocol" launch="${xmlEsc(url)}" duration="long"><visual><binding template="ToastGeneric">` +
     `<text>${xmlEsc(title)}</text><text>${xmlEsc(body)}</text></binding></visual>` +
@@ -218,9 +235,10 @@ function startupShortcut(): string {
 }
 
 /** Only the packaged .exe can autostart (a `deno run` dev setup would open a console at login). */
-export const isCompiled = () => /preprintradar[^\\/]*\.exe$/i.test(Deno.execPath());
+export const isCompiled = () => macHost || /preprintradar[^\\/]*\.exe$/i.test(Deno.execPath());
 
 export async function setAutostart(enabled: boolean): Promise<boolean> {
+  if (mac) return await nativeRequest("login", { enabled }) === true;
   const lnk = startupShortcut();
   if (!enabled) {
     try {
@@ -242,5 +260,5 @@ $s.Save()
 }
 
 export function autostartEnabled(): boolean {
-  return existsSync(startupShortcut());
+  return mac ? loginEnabled : existsSync(startupShortcut());
 }

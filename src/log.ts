@@ -15,7 +15,8 @@ function fmt(part: unknown): string {
 export function log(...parts: unknown[]) {
   const line = `${new Date().toISOString()} ${parts.map(fmt).join(" ")}`;
   try {
-    console.log(line);
+    if (Deno.args.includes("--mac-host")) console.error(line);
+    else console.log(line);
   } catch {
     // --no-terminal builds have no console
   }

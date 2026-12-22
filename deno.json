@@ -1,4 +1,5 @@
 {
+  "exclude": ["**/._*"],
   "tasks": {
     "dev": "deno run -A src/main.ts",
     "test": "deno test -A tests/",

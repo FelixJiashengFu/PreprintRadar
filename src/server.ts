@@ -29,6 +29,7 @@ import type { ExportMode, Paper, Topic } from "./types.ts";
 
 export interface ServerCtx {
   port: number;
+  session?: string;
   iconPng: string;
   quit: () => void;
 }
@@ -117,6 +118,7 @@ function appState() {
     app: APP_ID,
     version: VERSION,
     web: false,
+    platform: Deno.build.os,
     sources: SOURCES,
     sourceGroups: SOURCE_GROUPS,
     links: { repo: REPO_URL, web: WEB_URL, download: DOWNLOAD_URL },
@@ -195,8 +197,10 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
     if (next.autostart !== autostartEnabled()) {
       const ok = await setAutostart(next.autostart);
       if (!ok) {
-        next.autostart = false;
-        warning = "开机启动需要使用打包好的 PreprintRadar.exe";
+        next.autostart = autostartEnabled();
+        warning = Deno.build.os === "darwin"
+          ? "未能更改登录启动。请确认使用已安装的 App，并检查系统设置中的登录项。"
+          : "开机启动需要使用打包好的 PreprintRadar.exe";
       }
     }
     db.saveSettings(next);
@@ -417,6 +421,9 @@ export function makeHandler(ctx: ServerCtx) {
     const url = new URL(req.url);
     // DNS-rebinding and CSRF guards: only our own origin, and a custom header on writes
     if (!hosts.has(req.headers.get("host") ?? "")) return new Response("forbidden", { status: 403 });
+    if (ctx.session && url.pathname.startsWith("/api/") && req.headers.get("x-radar-session") !== ctx.session) {
+      return fail("forbidden", 403);
+    }
     if (req.method !== "GET" && req.method !== "HEAD") {
       const origin = req.headers.get("origin");
       if (req.headers.get("x-radar") !== "1" || (origin && !hosts.has(origin.replace(/^https?:\/\//, "")))) {
