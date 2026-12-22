@@ -320,7 +320,7 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width
 
 /* ---------- selection bar, jobs, toasts ---------- */
 .selbar { position: fixed; left: calc(50% + 118px); transform: translateX(-50%); bottom: 22px; background: var(--ink-bar); color: var(--panel); border-radius: 6px; box-shadow: var(--shadow-lg); padding: 8px; display: flex; gap: 8px; align-items: center; z-index: 46; font-family: var(--kai); }
-.selbar .menu { top: auto; bottom: calc(100% + 14px); color: var(--text); min-width: 182px; }
+.selbar .menu { top: auto; bottom: calc(100% + 14px); color: var(--text); min-width: 190px; max-height: 60dvh; overflow-y: auto; }
 .selbar .btn.ghost { border-color: transparent; }
 .selbar .btn.ghost:hover { background: color-mix(in srgb, var(--panel) 10%, transparent); }
 .sel-item { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center; overflow-wrap: anywhere; }

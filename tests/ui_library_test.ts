@@ -98,3 +98,32 @@ Deno.test("RIS preserves Unicode and one record per paper, with no injected tags
   assert.equal(publicLink("https://user:pass@example.org/foo"), "");
   assert.equal(publicLink(paper.url), paper.url);
 });
+
+Deno.test("Saved filters include abstract terms, feedback, local files and the last update", () => {
+  const a = { ...paper, abstract: "Visible-light catalysis", hasPdf: true, rating: 1, updated: "2026-11-01" };
+  const criteria = { query: "visible Li", rating: "1", pdf: "yes", order: "updated", year: "", source: "" };
+  assert.deepEqual(filterSaved([other, a], criteria), [a]);
+  assert.deepEqual(filterSaved([a], { ...criteria, pdf: "no" }), []);
+  assert.deepEqual(filterSaved([a], { ...criteria, rating: "0" }), []);
+  assert.deepEqual(filterSaved([other, a], { ...criteria, query: "", rating: "", pdf: "" }), [a, other]);
+});
+
+Deno.test("CSV review sheets keep Unicode, escape quotes and guard spreadsheet formula cells", () => {
+  const a = { ...paper, title: '  =1+2, "check"', abstract: "α\nbeta", url: "data:text/html,test" };
+  const csv = citationText([a, a], "csv", sourceName);
+  assert.ok(csv.startsWith("\uFEFF"));
+  assert.equal(csv.trimEnd().split("\r\n").length, 2);
+  assert.ok(csv.includes(`"'=1+2, ""check"""`));
+  assert.ok(csv.includes("α beta") && csv.includes("杨明") && csv.includes(paper.doi));
+  assert(!csv.includes("data:text/html"));
+});
+
+Deno.test("Markdown reading lists use safe links and escape content without inventing metadata", () => {
+  const a = { ...paper, title: "Title [A] <b>", url: "https://example.org/p(a)", abstract: "CO₂ uptake" };
+  const b = { ...other, url: "javascript:alert(1)", doi: undefined };
+  const md = citationText([a, a, b], "md", sourceName);
+  assert.equal(md.match(/^## /gm)?.length, 2);
+  assert.ok(md.includes("Title \\[A\\] &lt;b&gt;") && md.includes("CO₂ uptake"));
+  assert.ok(md.includes("https://example.org/p%28a%29") && md.includes(paper.doi));
+  assert(!md.includes("javascript:") && !md.includes("undefined"));
+});

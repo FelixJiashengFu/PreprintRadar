@@ -55,7 +55,7 @@ const head = `
   url: WEB_URL,
   description,
   applicationCategory: "EducationalApplication",
-  operatingSystem: "Web, Windows",
+  operatingSystem: "Web, macOS, Windows",
   inLanguage: "zh-CN",
   softwareVersion: VERSION,
   offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
@@ -70,9 +70,9 @@ const seo = `<article class="page seo">
       <h2>功能</h2><ul>
         <li>实时搜索：布尔语法（短语、前缀 *、排除 -、标题 / 作者限定），按时间和相关度排序</li>
         <li>兴趣主题与定时推荐：设定关键词与 arXiv 分类，每隔 N 小时或每天定时推荐，越用越懂你</li>
-        <li>一键导出：合并成带目录和书签的 PDF、逐篇打包、摘要清单、BibTeX 与 RIS 引用</li>
+        <li>一键导出：合并成带目录和书签的 PDF、逐篇打包、摘要清单、BibTeX 与 RIS 引用、CSV 表格和 Markdown 阅读清单</li>
       </ul>
-      <p><a href="${DOWNLOAD_URL}">下载 Windows 桌面版</a> · <a href="${REPO_URL}">GitHub 源代码</a></p>
+      <p><a href="${DOWNLOAD_URL}">下载 Mac 或 Windows 桌面版</a> · <a href="${REPO_URL}">GitHub 源代码</a></p>
       <noscript><p>这个网页需要启用 JavaScript。</p></noscript>
     </article>`;
 

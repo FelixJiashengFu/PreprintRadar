@@ -331,7 +331,7 @@ const state = {
   feedTopic: 0,
   unreadOnly: false,
   feedOffset: 0,
-  saved: { query: "", source: "", year: "", order: "saved" },
+  saved: { query: "", source: "", year: "", order: "saved", rating: "", pdf: "" },
   search: { q: "", sources: null, days: "30", field: "all", sort: "date", results: [], page: 0 },
 };
 
@@ -594,7 +594,8 @@ async function paperAction(act, el, art) {
         renderSide();
       }
       syncMarks(p);
-      rerender(p);
+      if (state.route === "saved" && state.saved.rating) state.handlers["refresh-saved"]?.();
+      else rerender(p);
       if (rating > 0) toast("记下了：以后会多推荐类似的文章");
       if (rating < 0) toast("记下了：以后会少推荐类似的文章");
       return;
@@ -639,7 +640,8 @@ main.addEventListener("drop", async (e) => {
     const p = state.papers.get(art.dataset.uid);
     p.hasPdf = true;
     syncMarks(p);
-    rerender(p);
+    if (state.route === "saved" && state.saved.pdf) state.handlers["refresh-saved"]?.();
+    else rerender(p);
     toast("已关联这篇的 PDF，导出时会直接使用");
   } catch (err) {
     fail(err);
@@ -691,7 +693,7 @@ function reviewSelection() {
 
 function downloadCitations(format) {
   const text = citationText([...state.selection.values()], format, srcName);
-  const mime = format === "ris" ? "application/x-research-info-systems" : "application/x-bibtex";
+  const mime = { ris: "application/x-research-info-systems", bib: "application/x-bibtex", csv: "text/csv", md: "text/markdown" }[format];
   return saveText(`PreprintRadar-${fmtDate(Date.now())}.${format}`, text, mime);
 }
 
@@ -741,6 +743,8 @@ $("#selbar").addEventListener("click", (ev) => {
   if (b.dataset.exp === "cite") return openMenu(b, [
     { label: "BibTeX (.bib)", sub: "LaTeX、Overleaf", run: () => downloadCitations("bib") },
     { label: "RIS (.ris)", sub: "Zotero、EndNote", run: () => downloadCitations("ris") },
+    { label: "文献表格 (.csv)", sub: "含 DOI、链接和摘要", run: () => downloadCitations("csv") },
+    { label: "阅读清单 (.md)", sub: "含摘要、待办和笔记栏", run: () => downloadCitations("md") },
   ]);
   const exportSelected = async (mode) => {
     const uids = [...state.selection.keys()];
@@ -1279,16 +1283,20 @@ async function renderSaved() {
   if (!ids.includes(filters.source)) filters.source = "";
   if (!years.includes(filters.year)) filters.year = "";
   main.innerHTML = `<div class="page"><div class="page-head"><div><h1>收藏</h1>
-    <div class="sub">筛选收藏，勾选后导出 PDF 或 BibTeX、RIS 引用。</div></div></div>
+    <div class="sub">勾选论文，导出 PDF、引用、文献表格或 Markdown 阅读清单。</div></div></div>
     <div id="saved-tools" hidden>
       <div class="searchbar"><div class="row">
-        <input type="text" id="saved-query" placeholder="筛选标题、作者、DOI 或编号" aria-label="筛选收藏" value="${esc(filters.query)}">
+        <input type="text" id="saved-query" placeholder="筛选标题、摘要、作者、DOI 或编号" aria-label="筛选收藏" value="${esc(filters.query)}">
         <button class="btn ghost" data-act="reset-saved">重置</button>
       </div><div class="row opts">
         <select id="saved-source" aria-label="来源"><option value="">全部来源</option>${options(ids, filters.source, srcName)}</select>
         <select id="saved-year" aria-label="发表年份"><option value="">全部年份</option>${options(years, filters.year)}</select>
-        <select id="saved-order" aria-label="排序">${options(["saved", "date", "title"], filters.order,
-          (o) => ({ saved: "收藏顺序", date: "最新发表", title: "标题顺序" })[o])}</select>
+        <select id="saved-rating" aria-label="相关性反馈"><option value="">全部反馈</option>${options(["1", "0", "-1"], filters.rating,
+          (v) => ({ "1": "相关", "0": "未评价", "-1": "不相关" })[v])}</select>
+        ${WEB ? "" : `<select id="saved-pdf" aria-label="本地 PDF"><option value="">全部文件状态</option>
+          ${options(["yes", "no"], filters.pdf, (v) => v === "yes" ? "有本地 PDF" : "缺本地 PDF")}</select>`}
+        <select id="saved-order" aria-label="排序">${options(["saved", "updated", "date", "title"], filters.order,
+          (o) => ({ saved: "收藏顺序", updated: "最近更新", date: "最新发表", title: "标题顺序" })[o])}</select>
         <span id="saved-count" role="status"></span><button class="btn small" data-act="select-all">全选结果</button>
       </div></div>
     </div>
@@ -1299,6 +1307,8 @@ async function renderSaved() {
     filters.source = $("#saved-source").value;
     filters.year = $("#saved-year").value;
     filters.order = $("#saved-order").value;
+    filters.rating = $("#saved-rating").value;
+    filters.pdf = $("#saved-pdf")?.value ?? "";
     const total = papers.filter((p) => p.starred).length;
     visible = filterSaved(papers, filters);
     $("#saved-tools").hidden = !total;

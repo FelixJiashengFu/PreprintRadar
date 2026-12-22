@@ -34,6 +34,7 @@ export function paperDto(p: Paper, extra: Extra, mark: Mark | undefined, rec: Re
     title: plainTitle(p.title),
     titleHtml: texToHtml(p.title, re),
     authors: p.authors,
+    abstract: plainTitle(p.abstract),
     abstractHtml: texToHtml(p.abstract, re, true),
     published: p.published,
     updated: p.updated,
