@@ -89,12 +89,18 @@ function doGenerate(trigger: "auto" | "manual"): BriefResult {
 
     const recs = db.recsBetween(since.toISOString(), now.toISOString());
     const names = new Map(db.listTopics().map((t) => [t.id, t.name]));
-    const items: BriefItem[] = recs.slice(0, MAX_ITEMS).map((r) => ({
-      paper: r.paper,
-      score: r.score,
-      matched: r.matched,
-      topics: r.topicIds.map((id) => names.get(id) ?? "").filter(Boolean),
-    }));
+    const marks = db.getMarks(recs.slice(0, MAX_ITEMS).map((r) => r.paper.uid));
+    const items: BriefItem[] = recs.slice(0, MAX_ITEMS).map((r) => {
+      const m = marks.get(r.paper.uid);
+      return {
+        paper: r.paper,
+        score: r.score,
+        matched: r.matched,
+        topics: r.topicIds.map((id) => names.get(id) ?? "").filter(Boolean),
+        note: m?.note || undefined,
+        tags: m?.tags?.length ? m.tags : undefined,
+      };
+    });
 
     if (!items.length) {
       // An empty manual preview before the scheduled time must not consume today's slot.

@@ -13,19 +13,33 @@ const plain = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
 const fold = (value) => value.normalize("NFKC").toLowerCase();
 
 /** Match every word, including across fields. Ignore publication timezone when testing a calendar year. */
-export function filterSaved(papers, { query, source, year, order, rating = "", pdf = "" }) {
+export function filterSaved(papers, { query = "", source = "", year = "", order = "saved", tag = "", scope = "starred", rating = "", pdf = "" }) {
   const words = fold(query).split(/\s+/).filter(Boolean);
+  const tagKey = fold(tag);
   const visible = papers.filter((p) => {
-    if (!p.starred || (source && p.source !== source) || (year && !p.published.startsWith(year))) return false;
+    const inScope = scope === "library"
+      ? (p.starred || !!p.note?.trim() || !!(p.tags?.length) || !!p.status || !!p.rating)
+      : scope === "noted"
+      ? !!p.note?.trim()
+      : scope === "reading"
+      ? p.status === "reading"
+      : scope === "done"
+      ? p.status === "done"
+      : scope === "liked"
+      ? p.rating > 0
+      : !!p.starred;
+    if (!inScope || (source && p.source !== source) || (year && !p.published.startsWith(year))) return false;
     if (rating && String(p.rating ?? 0) !== rating) return false;
     if (pdf && !!p.hasPdf !== (pdf === "yes")) return false;
+    if (tagKey && !(p.tags ?? []).some((t) => fold(t) === tagKey)) return false;
     if (!words.length) return true;
-    const text = fold([p.title, ...p.authors, p.doi, p.extId, p.abstract].join(" "));
+    const text = fold([p.title, ...(p.authors ?? []), p.doi, p.extId, p.abstractPlain ?? p.abstract, ...(p.tags ?? []), p.note].join(" "));
     return words.every((word) => text.includes(word));
   });
   if (order === "date") visible.sort((a, b) => Date.parse(b.published) - Date.parse(a.published));
   if (order === "updated") visible.sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated));
   if (order === "title") visible.sort((a, b) => a.title.localeCompare(b.title));
+  if (order === "score") visible.sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
   return visible;
 }
 
@@ -88,7 +102,7 @@ function reviewFile(papers, format, sourceName) {
     for (const p of unique.values()) {
       rows.push([
         p.title, p.authors.join(" · "), sourceName(p.source), p.published?.slice(0, 10), p.updated?.slice(0, 10),
-        p.version, p.doi, p.extId, publicLink(p.url), p.abstract,
+        p.version, p.doi, p.extId, publicLink(p.url), p.abstractPlain ?? p.abstract,
       ]);
     }
     return "\uFEFF" + rows.map((row) => row.map(csvField).join(",")).join("\r\n") + "\r\n";
@@ -100,7 +114,7 @@ function reviewFile(papers, format, sourceName) {
     lines.push("## " + (url ? "[" + title + "](" + url + ")" : title), "");
     if (p.authors.length) lines.push(mdField(p.authors.join(", ")), "");
     lines.push([sourceName(p.source), p.updated?.slice(0, 10), p.doi || p.extId].filter(Boolean).map(mdField).join(" · "), "");
-    if (p.abstract) lines.push("> " + mdField(p.abstract), "");
+    if (p.abstract) lines.push("> " + mdField(p.abstractPlain ?? p.abstract), "");
     lines.push("- [ ] 已读", "- 笔记", "");
   }
   return lines.join("\n");
@@ -153,4 +167,129 @@ export function citationText(papers, format, sourceName) {
   }
   const eol = format === "ris" ? "\r\n" : "\n";
   return records.join(eol + eol) + eol;
+}
+
+const csvCell = (v) => {
+  const raw = String(v ?? "").replace(/\r\n/g, "\n");
+  const s = typeof v === "string" && /^[=+\-@＝＋－＠]/u.test(raw.trimStart()) ? "'" + raw : raw;
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+/** Extended academic export formats: CSL-JSON (Zotero/Typst/Pandoc), UTF-8 BOM CSV, Obsidian Markdown. */
+export function exportText(papers, format, sourceName) {
+  if (format === "bib" || format === "ris") return citationText(papers, format, sourceName);
+  if (format === "reading") return citationText(papers, "md", sourceName);
+  if (format === "sheet") return citationText(papers, "csv", sourceName);
+  const byId = new Map();
+  for (const p of papers) byId.set(p.uid, latestRevision(byId.get(p.uid), p));
+  const unique = [...byId.values()];
+  if (format === "csl") {
+    const items = unique.map((p) => {
+      const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?/.exec(p.published ?? "");
+      const dateParts = m ? [m.slice(1).filter(Boolean).map(Number)] : undefined;
+      const author = (p.authors ?? []).map(plain).filter(Boolean).map((name) => {
+        const parts = name.split(/\s+/);
+        return parts.length > 1
+          ? { given: parts.slice(0, -1).join(" "), family: parts[parts.length - 1] }
+          : { literal: name };
+      });
+      const url = publicLink(p.url);
+      return {
+        id: p.uid.replace(/[^A-Za-z0-9:.-]+/g, "-"),
+        type: "article",
+        genre: "preprint",
+        title: plain(p.title),
+        ...(author.length ? { author } : {}),
+        ...(dateParts ? { issued: { "date-parts": dateParts } } : {}),
+        publisher: sourceName(p.source),
+        ...(p.doi ? { DOI: plain(p.doi) } : {}),
+        ...(url ? { URL: url } : {}),
+        ...(p.abstract ? { abstract: plain(p.abstract) } : {}),
+        ...(p.note ? { note: p.note } : {}),
+      };
+    });
+    return JSON.stringify(items, null, 2) + "\n";
+  }
+  if (format === "csv") {
+    const header = ["Title", "Authors", "Source", "Published", "Updated", "Version", "DOI", "URL", "PDF", "Categories", "Tags", "Status", "Rating", "Note"];
+    const rows = unique.map((p) => [
+      plain(p.title),
+      (p.authors ?? []).map(plain).join("; "),
+      sourceName(p.source),
+      (p.published ?? "").slice(0, 10),
+      (p.updated ?? "").slice(0, 10),
+      p.version ?? 1,
+      p.doi ?? "",
+      publicLink(p.url),
+      publicLink(p.pdfUrl),
+      (p.categories ?? []).join("; "),
+      (p.tags ?? []).join("; "),
+      p.status ?? "",
+      p.rating ?? 0,
+      p.note ?? "",
+    ]);
+    return "\ufeff" + [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+  }
+  // Obsidian / Notion ready Markdown with YAML frontmatter
+  const blocks = unique.map((p) => {
+    const url = publicLink(p.url);
+    const pdf = publicLink(p.pdfUrl);
+    const yamlStr = (s) => JSON.stringify(plain(s));
+    const fm = [
+      "---",
+      `title: ${yamlStr(p.title)}`,
+      `source: ${yamlStr(sourceName(p.source))}`,
+      `uid: ${yamlStr(p.uid)}`,
+      `date: ${(p.published ?? "").slice(0, 10) || ""}`,
+      ...(p.doi ? [`doi: ${yamlStr(p.doi)}`] : []),
+      ...(url ? [`url: ${yamlStr(url)}`] : []),
+      ...(pdf ? [`pdf: ${yamlStr(pdf)}`] : []),
+      ...(p.authors?.length ? [`authors: [${p.authors.map(yamlStr).join(", ")}]`] : []),
+      ...(p.tags?.length ? [`tags: [${p.tags.map(yamlStr).join(", ")}]`] : []),
+      ...(p.status ? [`status: ${yamlStr(p.status)}`] : []),
+      "---",
+    ].join("\n");
+    const lines = [
+      fm,
+      "",
+      `# ${plain(p.title)}`,
+      "",
+      `**Authors**: ${(p.authors ?? []).map(plain).join(", ") || "—"}  `,
+      `**Source**: ${sourceName(p.source)} · **Date**: ${(p.updated || p.published || "").slice(0, 10)}${p.doi ? ` · **DOI**: \`${p.doi}\`` : ""}`,
+      ...(url ? [`**Links**: [Preprint](${url})${pdf ? ` · [PDF](${pdf})` : ""}`] : []),
+      ...(p.enrichment?.publishedIn ? [`**Published in**: ${p.enrichment.publishedIn.journal}${p.enrichment.publishedIn.year ? ` (${p.enrichment.publishedIn.year})` : ""}`] : []),
+      ...(p.aiSummary ? ["", "## AI 速读", "", `> **${p.aiSummary.zhTitle}**`, ">", `> ${p.aiSummary.tldr}`, "", ...p.aiSummary.highlights.map((h) => `- ${h}`)] : []),
+      ...(p.note?.trim() ? ["", "## Notes", "", p.note.trim()] : []),
+      ...(p.abstract ? ["", "## Abstract", "", p.abstract.trim()] : []),
+    ];
+    return lines.join("\n");
+  });
+  return blocks.join("\n\n---\n\n") + "\n";
+}
+
+/** One-click single-paper formatted citation for quick clipboard copy. */
+export function formatQuickCitation(p, style, sourceName) {
+  const year = /^\d{4}/.exec(p.published ?? "")?.[0] ?? "n.d.";
+  const authors = (p.authors ?? []).map(plain).filter(Boolean);
+  const url = publicLink(p.url);
+  const src = sourceName(p.source);
+  if (style === "bib") return citationText([p], "bib", sourceName).trim();
+  if (style === "ris") return citationText([p], "ris", sourceName).trim();
+  if (style === "md") {
+    const first = authors[0] ? `${authors[0]}${authors.length > 1 ? " et al." : ""}` : src;
+    return url ? `[${plain(p.title)}](${url}) — ${first} (${year}, ${src})` : `${plain(p.title)} — ${first} (${year}, ${src})`;
+  }
+  if (style === "apa") {
+    const au = authors.length > 6
+      ? `${authors.slice(0, 5).join(", ")}, ..., & ${authors[authors.length - 1]}`
+      : authors.length > 1
+      ? `${authors.slice(0, -1).join(", ")}, & ${authors[authors.length - 1]}`
+      : (authors[0] ?? src);
+    const id = p.doi ? `https://doi.org/${p.doi}` : url;
+    return `${au} (${year}). ${plain(p.title)}. ${src}.${id ? " " + id : ""}`;
+  }
+  // nature / science style
+  const au = authors.length > 5 ? `${authors[0]} et al.` : (authors.join(", ") || src);
+  const id = p.doi ? `https://doi.org/${p.doi}` : url;
+  return `${au} ${plain(p.title)}. ${src} (${year}).${id ? " " + id : ""}`;
 }

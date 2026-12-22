@@ -1,8 +1,9 @@
 /** Shared validation for both in-browser and loopback requests. */
 import type { SearchParams } from "./engine.ts";
 import { parseQuery, QueryError } from "./query.ts";
+import { webUrl } from "./sources/metadata.ts";
 import { DEFAULT_SOURCES, isSource } from "./sources/registry.ts";
-import type { Topic } from "./types.ts";
+import type { AlternateSource, Topic } from "./types.ts";
 
 export type TopicInput = Pick<Topic, "name" | "query" | "sources" | "arxivCats" | "enabled">;
 
@@ -63,9 +64,12 @@ export function searchParams(q: URLSearchParams): SearchParams {
   const page = Number(q.get("page") || 0);
   if (!Number.isInteger(days) || days < 0 || days > 36500) throw new QueryError("检索天数无效");
   if (!Number.isInteger(page) || page < 0 || page > 10000) throw new QueryError("页码无效");
+  const rawCats = (q.get("cats") ?? "").split(",").map((c) => c.trim()).filter(Boolean);
+  const arxivCats = [...new Set(rawCats.filter((c) => /^[a-z-]+(\.[A-Za-z-]+)?$/.test(c) && c.length <= 60))].slice(0, 20);
   return {
     q: q.get("q") ?? "",
     sources: sources.length ? sources : DEFAULT_SOURCES,
+    arxivCats: arxivCats.length ? arxivCats : undefined,
     days: days || null,
     field: field === "ti" || field === "au" ? field : "all",
     sort: q.get("sort") === "relevance" ? "relevance" : "date",
@@ -80,4 +84,110 @@ export function exportIds(input: unknown, exists: (uid: string) => boolean) {
   const missing = ids.filter((uid) => !exists(uid));
   if (missing.length) throw new QueryError("有 " + missing.length + " 篇文章已失效，请刷新并重新选择");
   return ids;
+}
+
+export function sanitizeTags(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const t = String(item ?? "").replace(/\s+/g, " ").trim().slice(0, 32);
+    const key = t.toLowerCase();
+    if (!t || seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+export function sanitizeNote(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\r\n/g, "\n").slice(0, 10_000);
+}
+
+export function sanitizeStatus(raw: unknown): "" | "reading" | "done" {
+  return raw === "reading" || raw === "done" ? raw : "";
+}
+
+export interface WorkspaceLibraryEntry {
+  paper: import("./types.ts").Paper;
+  mark: {
+    rating: number;
+    starred: boolean;
+    note: string;
+    tags: string[];
+    status: "" | "reading" | "done";
+  };
+}
+
+/** Validate a full portable workspace backup (or a legacy v1 topics file). Never imports secrets or paths. */
+export function planWorkspaceImport(file: Record<string, unknown>, existingTopics: TopicInput[]) {
+  if (file.format === "PreprintRadar/topics" && file.version === 1) {
+    const topicsPlan = planImport(file, existingTopics);
+    return { ...topicsPlan, library: [] as WorkspaceLibraryEntry[] };
+  }
+  if (file.format !== "PreprintRadar/workspace" || file.version !== 2) {
+    throw new QueryError("请选择预印本雷达导出的工作区备份或主题 JSON 文件");
+  }
+  const topicsList = Array.isArray(file.topics) ? file.topics : [];
+  const topicsPlan = planImport({ format: "PreprintRadar/topics", version: 1, topics: topicsList }, existingTopics);
+  const rawLib = Array.isArray(file.library) ? file.library : [];
+  if (rawLib.length > 5000) throw new QueryError("一次最多导入 5000 条文献记录");
+  const library: WorkspaceLibraryEntry[] = [];
+  const seenUids = new Set<string>();
+  for (const [i, row] of rawLib.entries()) {
+    if (!row || typeof row !== "object") throw new QueryError(`第 ${i + 1} 条文献格式有误`);
+    const r = row as Record<string, unknown>;
+    const p = r.paper as Record<string, unknown> | undefined;
+    const m = (r.mark && typeof r.mark === "object" ? r.mark : {}) as Record<string, unknown>;
+    if (!p || typeof p.uid !== "string" || !p.uid.trim() || !isSource(p.source) || typeof p.title !== "string" || !p.title.trim()) {
+      throw new QueryError(`第 ${i + 1} 条文献缺少有效编号或标题`);
+    }
+    if (!p.uid.startsWith(p.source + ":") || p.uid.length > 512) {
+      throw new QueryError(`第 ${i + 1} 条文献编号与平台不一致`);
+    }
+    if (seenUids.has(p.uid)) continue;
+    seenUids.add(p.uid);
+    const alsoOn: AlternateSource[] = [];
+    if (Array.isArray(p.alsoOn)) {
+      for (const mirror of p.alsoOn) {
+        if (!mirror || !isSource(mirror.source) || typeof mirror.uid !== "string" ||
+          !mirror.uid.startsWith(mirror.source + ":") || mirror.uid === p.uid) continue;
+        alsoOn.push({
+          source: mirror.source, uid: mirror.uid, extId: String(mirror.extId ?? ""),
+          url: webUrl(mirror.url) ?? "", pdfUrl: webUrl(mirror.pdfUrl) ?? "",
+          ...(typeof mirror.doi === "string" ? { doi: mirror.doi } : {}),
+        });
+        if (alsoOn.length === 32) break;
+      }
+    }
+    const paper: import("./types.ts").Paper = {
+      uid: p.uid,
+      ...(alsoOn.length ? { alsoOn } : {}),
+      source: p.source,
+      extId: String(p.extId ?? p.uid).slice(0, 512),
+      version: Math.max(1, Math.min(99, Math.round(Number(p.version) || 1))),
+      title: p.title.slice(0, 1000),
+      authors: Array.isArray(p.authors) ? p.authors.map(String).filter(Boolean).slice(0, 200) : [],
+      abstract: typeof p.abstract === "string" ? p.abstract.slice(0, 20_000) : "",
+      published: typeof p.published === "string" ? p.published : "",
+      updated: typeof p.updated === "string" ? p.updated : (typeof p.published === "string" ? p.published : ""),
+      categories: Array.isArray(p.categories) ? p.categories.map(String).filter(Boolean).slice(0, 20) : [],
+      doi: typeof p.doi === "string" && p.doi.trim() ? p.doi.trim().slice(0, 200) : undefined,
+      url: webUrl(p.url) ?? "",
+      pdfUrl: webUrl(p.pdfUrl) ?? "",
+      comment: typeof p.comment === "string" ? p.comment.slice(0, 1000) : undefined,
+      journalRef: typeof p.journalRef === "string" ? p.journalRef.slice(0, 500) : undefined,
+      license: typeof p.license === "string" ? p.license.slice(0, 300) : undefined,
+    };
+    const rating = typeof m.rating === "number" ? Math.max(-1, Math.min(1, Math.round(m.rating))) : 0;
+    const starred = m.starred === true;
+    const note = sanitizeNote(m.note);
+    const tags = sanitizeTags(m.tags);
+    const status = sanitizeStatus(m.status);
+    if (!starred && !rating && !note && !tags.length && !status) continue;
+    library.push({ paper, mark: { rating, starred, note, tags, status } });
+  }
+  return { ...topicsPlan, library };
 }

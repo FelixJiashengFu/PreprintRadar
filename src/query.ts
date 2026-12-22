@@ -10,7 +10,7 @@
  * into an arXiv search_query to fetch a superset of candidates.
  */
 
-export type Field = "all" | "ti" | "abs" | "au";
+export type Field = "all" | "ti" | "abs" | "au" | "cat";
 export interface TermNode {
   t: "term";
   text: string;
@@ -38,6 +38,8 @@ const FIELDS: Record<string, Field> = {
   abstract: "abs",
   au: "au",
   author: "au",
+  cat: "cat",
+  category: "cat",
   all: "all",
 };
 const QUOTES = new Set(['"', "“", "”"]);
@@ -278,20 +280,27 @@ export interface Doc {
   title: string;
   abstract: string;
   authors: string;
+  categories?: string;
 }
 
-export function makeDoc(p: { title: string; abstract: string; authors: string[] }): Doc {
-  return { title: normalizeText(p.title), abstract: normalizeText(p.abstract), authors: normalizeText(p.authors.join("; ")) };
+export function makeDoc(p: { title: string; abstract: string; authors: string[]; categories?: string[] }): Doc {
+  return {
+    title: normalizeText(p.title),
+    abstract: normalizeText(p.abstract),
+    authors: normalizeText(p.authors.join("; ")),
+    categories: normalizeText((p.categories ?? []).join(" ")),
+  };
 }
 
 const count = (re: RegExp, s: string) => (s.match(re) ?? []).length;
 
-export function termHits(t: TermNode, d: Doc): { title: number; abstract: number; authors: number } {
+export function termHits(t: TermNode, d: Doc): { title: number; abstract: number; authors: number; categories: number } {
   const re = termRe(t);
   return {
     title: t.field === "all" || t.field === "ti" ? count(re, d.title) : 0,
     abstract: t.field === "all" || t.field === "abs" ? count(re, d.abstract) : 0,
     authors: t.field === "au" ? count(re, d.authors) : 0,
+    categories: t.field === "cat" ? count(re, d.categories ?? "") : 0,
   };
 }
 
@@ -300,7 +309,7 @@ export function evaluate(node: QNode | null, d: Doc): boolean {
   switch (node.t) {
     case "term": {
       const h = termHits(node, d);
-      return h.title + h.abstract + h.authors > 0;
+      return h.title + h.abstract + h.authors + h.categories > 0;
     }
     case "and":
       return node.kids.every((k) => evaluate(k, d));
@@ -331,6 +340,7 @@ const isPlainWord = (s: string) => /^[\p{L}\p{N}]+$/u.test(s);
 function termToArxiv(t: TermNode): string {
   const f = t.field;
   const text = t.text.replace(/["“”]/g, "").trim();
+  if (f === "cat") return `cat:${text}`;
   // arXiv stems terms itself ("catalyst" = "catalysts"), so plain words and phrases go through as-is
   if (isPlainWord(text)) return t.prefix ? `${f}:${text}*` : `${f}:${text}`;
   return `${f}:"${text}"`;
@@ -395,7 +405,7 @@ export function toCrossref(node: QNode | null): string {
   return (whole.length ? whole : terms).map((t) => t.text).join(" ");
 }
 
-const FIELD_LABEL: Record<Field, string> = { all: "", ti: "标题:", abs: "摘要:", au: "作者:" };
+const FIELD_LABEL: Record<Field, string> = { all: "", ti: "标题:", abs: "摘要:", au: "作者:", cat: "分类:" };
 
 /** Human-readable rendering, shown in the UI so users see how their query was understood. */
 export function describe(node: QNode | null, top = true): string {
@@ -416,4 +426,24 @@ export function describe(node: QNode | null, top = true): string {
       return top ? s : `(${s})`;
     }
   }
+}
+
+export interface DirectIdentifier {
+  kind: "arxiv" | "doi";
+  id: string;
+}
+
+/** Detect when the user pasted a direct arXiv ID/URL or DOI/URL instead of a keyword query. */
+export function detectDirectIdentifier(raw: string): DirectIdentifier | null {
+  const s = (raw ?? "").trim();
+  if (!s || /\s/.test(s)) return null;
+  const arxivUrl = s.match(/^https?:\/\/(?:www\.)?arxiv\.org\/(?:abs|pdf|html)\/(\d{4}\.\d{4,5}|[a-z-]+(?:\.[a-z-]+)?\/\d{7})(?:v\d+)?(?:\.pdf)?(?:[?#].*)?$/i);
+  if (arxivUrl) return { kind: "arxiv", id: arxivUrl[1] };
+  const arxivPref = s.match(/^(?:arxiv:)?(\d{4}\.\d{4,5}|[a-z-]+\/\d{7})(?:v\d+)?$/i);
+  if (arxivPref) return { kind: "arxiv", id: arxivPref[1] };
+  const arxivDoi = s.match(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:)?(10\.48550\/arxiv\.(\d{4}\.\d{4,5}|[a-z-]+\/\d{7}))(?:v\d+)?$/i);
+  if (arxivDoi) return { kind: "arxiv", id: arxivDoi[2] };
+  const doi = s.match(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:)?(10\.\d{4,9}\/[^\s?#]+)$/i);
+  if (doi) return { kind: "doi", id: doi[1].replace(/[.,;)]+$/, "") };
+  return null;
 }

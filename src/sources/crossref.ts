@@ -187,6 +187,28 @@ export const DEFS: Record<CrossrefOnly, Def> = {
     ident: byRe(/agrirxiv\.(\d{4}\.\d+)(?:[./]v(\d+))?$/i),
     pdf: landingOnly,
   },
+  techrxiv: {
+    prefixes: ["10.36227"],
+    ident: byRe(/^10\.36227\/techrxiv[.-]?(.+?)(?:[/.-]v(\d+))?$/i),
+    pdf: (doi, _id, links) => linkWith(links, /\/doi\/pdf\//) ?? `https://www.techrxiv.org/doi/pdf/${doi}`,
+  },
+  optica: {
+    prefixes: ["10.1364"],
+    accept: (doi) => /\/opticaopen\./i.test(doi),
+    ident: byRe(/opticaopen\.(\d+)(?:\.v(\d+))?$/i),
+    pdf: (_doi, _id, links, landing) => linkWith(links, /figshare\.com\/files\/|\.pdf($|\?)|\/download/i) ?? landing,
+  },
+  verixiv: {
+    prefixes: ["10.12688"],
+    accept: (doi) => /\/verixiv\./i.test(doi),
+    ident: byRe(/verixiv\.(\d+)(?:\.(\d+))?$/i),
+    pdf: landingOnly,
+  },
+  advance: {
+    prefixes: ["10.31124"],
+    ident: byRe(/^10\.31124\/advance[.-]?(.+?)(?:[/.-]v(\d+))?$/i),
+    pdf: (doi, _id, links) => linkWith(links, /\/doi\/pdf\//) ?? `https://advance.sagepub.com/doi/pdf/${doi}`,
+  },
 };
 
 function dateFromParts(d: X): string | null {

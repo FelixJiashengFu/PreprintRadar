@@ -1,9 +1,9 @@
 import { DatabaseSync } from "node:sqlite";
 import { dirname } from "node:path";
 import { DB_PATH, DEFAULT_SETTINGS, sanitizeSettings, type Settings } from "./config.ts";
-import type { Mark, RecInfo } from "./dto.ts";
-import type { TopicInput } from "./inputs.ts";
-import type { ExportKind, Paper, Source, Topic } from "./types.ts";
+import type { Mark, PaperExtraCache, RecInfo } from "./dto.ts";
+import { sanitizeNote, sanitizeStatus, sanitizeTags, type TopicInput, type WorkspaceLibraryEntry } from "./inputs.ts";
+import type { AiSummary, AlternateSource, ExportKind, Paper, PaperEnrichment, ReadStatus, Source, Topic } from "./types.ts";
 
 export type { Mark, RecInfo } from "./dto.ts";
 
@@ -29,7 +29,11 @@ CREATE TABLE IF NOT EXISTS recs (
 );
 CREATE INDEX IF NOT EXISTS recs_run ON recs(run_id);
 CREATE TABLE IF NOT EXISTS marks (
-  uid TEXT PRIMARY KEY, rating INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0, updated_at TEXT
+  uid TEXT PRIMARY KEY, rating INTEGER NOT NULL DEFAULT 0, starred INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT '', updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS paper_extras (
+  uid TEXT PRIMARY KEY, enrichment TEXT, ai_summary TEXT, updated_at TEXT
 );
 CREATE TABLE IF NOT EXISTS exports (
   id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, mode TEXT, title TEXT, n INTEGER, n_missing INTEGER,
@@ -40,11 +44,27 @@ CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 
 let db: DatabaseSync;
 
+function ensureColumn(table: string, col: string, ddl: string) {
+  const cols = (db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).map((r) => String(r.name));
+  if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+}
+
 export function openDb(path = DB_PATH) {
   Deno.mkdirSync(dirname(path), { recursive: true });
   db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 3000;");
-  db.exec(SCHEMA);
+  // Apply v1.x schema additions atomically; existing v2 data is left intact.
+  transaction(() => {
+    db.exec(SCHEMA);
+    ensureColumn("papers", "also_on", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn("marks", "note", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn("marks", "tags", "TEXT NOT NULL DEFAULT '[]'");
+    ensureColumn("marks", "status", "TEXT NOT NULL DEFAULT ''");
+  });
+}
+
+export function closeDb() {
+  db.close();
 }
 
 // Synchronous work only. A failed batch must not leave orphan papers or half a recommendation run.
@@ -93,6 +113,7 @@ export function saveSettings(s: Settings) {
 // ---------------------------------------------------------------- papers
 
 function rowToPaper(r: Row): Paper {
+  const alsoOn = json<AlternateSource[]>(r.also_on, []);
   return {
     uid: r.uid,
     source: r.source as Source,
@@ -110,6 +131,7 @@ function rowToPaper(r: Row): Paper {
     comment: r.comment ?? undefined,
     journalRef: r.journal_ref ?? undefined,
     license: r.license ?? undefined,
+    ...(alsoOn.length ? { alsoOn } : {}),
   };
 }
 
@@ -117,19 +139,21 @@ function rowToPaper(r: Row): Paper {
 export function upsertPaper(p: Paper) {
   db.prepare(`
     INSERT INTO papers (uid, source, ext_id, version, title, authors, abstract, published, updated, categories, doi,
-                        url, pdf_url, comment, journal_ref, license, fetched_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        url, pdf_url, comment, journal_ref, license, also_on, fetched_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(uid) DO UPDATE SET
       version = excluded.version, title = excluded.title, authors = excluded.authors, abstract = excluded.abstract,
       published = excluded.published, updated = excluded.updated, categories = excluded.categories,
       doi = excluded.doi, url = excluded.url, pdf_url = excluded.pdf_url, comment = excluded.comment,
-      journal_ref = excluded.journal_ref, license = excluded.license, fetched_at = excluded.fetched_at
+      journal_ref = excluded.journal_ref, license = excluded.license,
+      also_on = CASE WHEN excluded.also_on != '[]' THEN excluded.also_on ELSE papers.also_on END,
+      fetched_at = excluded.fetched_at
     WHERE excluded.version > papers.version OR
       (excluded.version = papers.version AND (papers.updated IS NULL OR julianday(excluded.updated) >= julianday(papers.updated) OR julianday(papers.updated) IS NULL))
   `).run(
     p.uid, p.source, p.extId, p.version, p.title, JSON.stringify(p.authors), p.abstract, p.published, p.updated,
     JSON.stringify(p.categories), p.doi ?? null, p.url, p.pdfUrl, p.comment ?? null, p.journalRef ?? null,
-    p.license ?? null, now(),
+    p.license ?? null, JSON.stringify(p.alsoOn ?? []), now(),
   );
 }
 
@@ -361,21 +385,150 @@ export function markAllRead(runId?: number) {
 
 export function getMarks(uids: string[]): Map<string, Mark> {
   const out = new Map<string, Mark>();
-  const stmt = db.prepare("SELECT rating, starred FROM marks WHERE uid = ?");
+  const stmt = db.prepare("SELECT rating, starred, note, tags, status FROM marks WHERE uid = ?");
   for (const uid of uids) {
     const r = stmt.get(uid) as Row | undefined;
-    if (r) out.set(uid, { rating: r.rating, starred: !!r.starred });
+    if (r) {
+      out.set(uid, {
+        rating: r.rating,
+        starred: !!r.starred,
+        note: String(r.note ?? ""),
+        tags: json<string[]>(r.tags, []),
+        status: sanitizeStatus(r.status),
+      });
+    }
   }
   return out;
 }
 
 export function setMark(uid: string, patch: Partial<Mark>) {
-  const cur = getMarks([uid]).get(uid) ?? { rating: 0, starred: false };
-  const next = { ...cur, ...patch };
-  db.prepare(`INSERT INTO marks (uid, rating, starred, updated_at) VALUES (?, ?, ?, ?)
-    ON CONFLICT(uid) DO UPDATE SET rating = excluded.rating, starred = excluded.starred, updated_at = excluded.updated_at`)
-    .run(uid, next.rating, next.starred ? 1 : 0, now());
+  const cur = getMarks([uid]).get(uid) ?? { rating: 0, starred: false, note: "", tags: [], status: "" as ReadStatus };
+  const next: Mark = {
+    rating: patch.rating !== undefined ? patch.rating : cur.rating,
+    starred: patch.starred !== undefined ? patch.starred : cur.starred,
+    note: patch.note !== undefined ? sanitizeNote(patch.note) : (cur.note ?? ""),
+    tags: patch.tags !== undefined ? sanitizeTags(patch.tags) : (cur.tags ?? []),
+    status: patch.status !== undefined ? sanitizeStatus(patch.status) : (cur.status ?? ""),
+  };
+  db.prepare(`INSERT INTO marks (uid, rating, starred, note, tags, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(uid) DO UPDATE SET
+      rating = excluded.rating, starred = excluded.starred, note = excluded.note,
+      tags = excluded.tags, status = excluded.status, updated_at = excluded.updated_at`)
+    .run(uid, next.rating, next.starred ? 1 : 0, next.note ?? "", JSON.stringify(next.tags ?? []), next.status ?? "", now());
   return next;
+}
+
+export function allTags(): { tag: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const r of db.prepare("SELECT tags FROM marks WHERE tags != '[]'").all() as Row[]) {
+    for (const tag of json<string[]>(r.tags, [])) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([tag, count]) => ({ tag, count }));
+}
+
+export function allPapers(limit = 5000): Paper[] {
+  return (db.prepare("SELECT * FROM papers ORDER BY fetched_at DESC LIMIT ?").all(limit) as Row[]).map(rowToPaper);
+}
+
+export function allRecs(): Map<string, RecInfo> {
+  const out = new Map<string, RecInfo>();
+  for (const r of db.prepare("SELECT * FROM recs").all() as Row[]) {
+    out.set(String(r.uid), {
+      runId: r.run_id,
+      topicIds: json<number[]>(r.topic_ids, []),
+      score: r.score,
+      matched: json<string[]>(r.matched, []),
+      read: !!r.read,
+      createdAt: r.created_at,
+    });
+  }
+  return out;
+}
+
+export function allMarks(): Map<string, Mark> {
+  const out = new Map<string, Mark>();
+  for (const r of db.prepare("SELECT uid, rating, starred, note, tags, status FROM marks").all() as Row[]) {
+    out.set(String(r.uid), {
+      rating: r.rating,
+      starred: !!r.starred,
+      note: String(r.note ?? ""),
+      tags: json<string[]>(r.tags, []),
+      status: sanitizeStatus(r.status),
+    });
+  }
+  return out;
+}
+
+export function getPaperExtras(uids: string[]): Map<string, PaperExtraCache> {
+  const out = new Map<string, PaperExtraCache>();
+  const stmt = db.prepare("SELECT enrichment, ai_summary FROM paper_extras WHERE uid = ?");
+  for (const uid of uids) {
+    const r = stmt.get(uid) as Row | undefined;
+    if (r) {
+      const enrichment = json<PaperEnrichment | undefined>(r.enrichment, undefined);
+      const aiSummary = json<AiSummary | undefined>(r.ai_summary, undefined);
+      if (enrichment || aiSummary) out.set(uid, { enrichment, aiSummary });
+    }
+  }
+  return out;
+}
+
+export function saveEnrichment(uid: string, enrichment: PaperEnrichment) {
+  db.prepare(`INSERT INTO paper_extras (uid, enrichment, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(uid) DO UPDATE SET enrichment = excluded.enrichment, updated_at = excluded.updated_at`)
+    .run(uid, JSON.stringify(enrichment), now());
+}
+
+export function saveAiSummary(uid: string, summary: AiSummary) {
+  db.prepare(`INSERT INTO paper_extras (uid, ai_summary, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(uid) DO UPDATE SET ai_summary = excluded.ai_summary, updated_at = excluded.updated_at`)
+    .run(uid, JSON.stringify(summary), now());
+}
+
+export function exportWorkspace() {
+  const topics = listTopics().map(({ name, query, sources, arxivCats, enabled }) => ({ name, query, sources, arxivCats, enabled }));
+  const rows = db.prepare(
+    `SELECT papers.*, marks.rating AS m_rating, marks.starred AS m_starred, marks.note AS m_note,
+            marks.tags AS m_tags, marks.status AS m_status
+       FROM marks JOIN papers ON papers.uid = marks.uid
+      WHERE marks.starred = 1 OR marks.rating != 0 OR marks.note != '' OR marks.tags != '[]' OR marks.status != ''
+      ORDER BY marks.updated_at DESC`,
+  ).all() as Row[];
+  const library = rows.map((r) => ({
+    paper: rowToPaper(r),
+    mark: {
+      rating: Number(r.m_rating ?? 0),
+      starred: !!r.m_starred,
+      note: String(r.m_note ?? ""),
+      tags: json<string[]>(r.m_tags, []),
+      status: sanitizeStatus(r.m_status),
+    },
+  }));
+  return { format: "PreprintRadar/workspace", version: 2, exportedAt: now(), topics, library };
+}
+
+export function importWorkspace(additions: TopicInput[], library: WorkspaceLibraryEntry[]) {
+  let mergedPapers = 0;
+  transaction(() => {
+    for (const t of additions) createTopic(t);
+    for (const { paper, mark } of library) {
+      upsertPaper(paper);
+      const cur = getMarks([paper.uid]).get(paper.uid);
+      const mergedTags = sanitizeTags([...(cur?.tags ?? []), ...mark.tags]);
+      const mergedNote = cur?.note?.trim()
+        ? (mark.note.trim() && !cur.note.includes(mark.note.trim()) ? `${cur.note}\n\n${mark.note}` : cur.note)
+        : mark.note;
+      setMark(paper.uid, {
+        starred: (cur?.starred ?? false) || mark.starred,
+        rating: cur?.rating ? cur.rating : mark.rating,
+        tags: mergedTags,
+        note: mergedNote,
+        status: cur?.status || mark.status,
+      });
+      mergedPapers++;
+    }
+  });
+  return { addedTopics: additions.length, mergedPapers };
 }
 
 export function ratedPapers(rating: 1 | -1, limit = 300): Paper[] {
@@ -390,6 +543,13 @@ export function dislikedUids(): Set<string> {
 
 export function starredUids(): string[] {
   return (db.prepare("SELECT uid FROM marks WHERE starred = 1 ORDER BY updated_at DESC").all() as Row[]).map((r) => r.uid);
+}
+
+/** Include all user feedback, including ratings on unstarred papers. */
+export function libraryUids(): string[] {
+  return (db.prepare(
+    "SELECT uid FROM marks WHERE starred = 1 OR rating != 0 OR note != '' OR tags != '[]' OR status != '' ORDER BY updated_at DESC",
+  ).all() as Row[]).map((r) => r.uid);
 }
 
 // ---------------------------------------------------------------- exports

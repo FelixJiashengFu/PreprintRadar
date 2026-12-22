@@ -21,7 +21,7 @@ extension RadarApp: NSMenuDelegate {
             edit.addItem(withTitle: name, action: Selector(action), keyEquivalent: key)
         }
         let pages = menu("前往")
-        for (i, name) in ["推荐", "搜索", "兴趣主题", "收藏", "导出记录"].enumerated() {
+        for (i, name) in ["推荐", "搜索", "兴趣主题", "收藏", "导出记录", "洞察"].enumerated() {
             pages.addItem(withTitle: name, action: #selector(openPage(_:)), keyEquivalent: String(i+1)).representedObject = routes[i]
         }
         let windows = menu("窗口")

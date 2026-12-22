@@ -1,9 +1,11 @@
 /// <reference lib="dom" />
 /** The web version keeps everything in the visitor's own browser (localStorage), nothing on a server. */
-import type { Mark, RecInfo } from "../dto.ts";
+import { aiConfigForRequest } from "../ai.ts";
+import type { Mark, PaperExtraCache, RecInfo } from "../dto.ts";
+import { sanitizeNote, sanitizeStatus, sanitizeTags, type TopicInput, type WorkspaceLibraryEntry } from "../inputs.ts";
 import { MIN_INTERVAL_MINUTES, type ScheduleSettings } from "../schedule.ts";
 import { DEFAULT_SOURCES, isSource } from "../sources/registry.ts";
-import type { Paper, Source, Topic } from "../types.ts";
+import type { AiSummary, Paper, PaperEnrichment, ReadStatus, Source, Topic } from "../types.ts";
 
 export interface WebSettings extends ScheduleSettings {
   lookbackDays: number;
@@ -12,6 +14,10 @@ export interface WebSettings extends ScheduleSettings {
   /** browser notifications when a run finds something while the page is open */
   notify: boolean;
   searchSources: Source[];
+  aiEnabled: boolean;
+  aiBaseUrl: string;
+  aiApiKey: string;
+  aiModel: string;
 }
 
 export const DEFAULT_WEB_SETTINGS: WebSettings = {
@@ -25,6 +31,10 @@ export const DEFAULT_WEB_SETTINGS: WebSettings = {
   minScore: 25,
   notify: false,
   searchSources: DEFAULT_SOURCES,
+  aiEnabled: false,
+  aiBaseUrl: "http://127.0.0.1:11434/v1",
+  aiApiKey: "",
+  aiModel: "qwen2.5:7b",
 };
 
 export interface RunRow {
@@ -42,7 +52,7 @@ export interface RunRow {
 
 const PREFIX = "radar1:";
 const MAX_RUNS = 60;
-type StoreKey = "settings" | "topics" | "runs" | "recs" | "papers" | "marks";
+type StoreKey = "settings" | "topics" | "runs" | "recs" | "papers" | "marks" | "extras";
 
 export class StorageError extends Error {
   constructor() {
@@ -70,6 +80,7 @@ export function sanitizeWebSettings(input: Record<string, unknown>, base: WebSet
   if (["minutes", "hours", "days"].includes(String(input.intervalUnit))) s.intervalUnit = input.intervalUnit as WebSettings["intervalUnit"];
   if (typeof input.dailyTime === "string" && /^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(input.dailyTime)) s.dailyTime = input.dailyTime.padStart(5, "0");
   if (typeof input.notify === "boolean") s.notify = input.notify;
+  Object.assign(s, aiConfigForRequest(input, base));
   if (Array.isArray(input.searchSources)) {
     const src = input.searchSources.filter(isSource);
     if (src.length) s.searchSources = src;
@@ -89,6 +100,7 @@ export class Store {
   recs: Record<string, RecInfo> = read("recs", {});
   papers: Record<string, Paper> = read("papers", {});
   marks: Record<string, Mark & { updatedAt: string }> = read("marks", {});
+  extras: Record<string, PaperExtraCache> = read("extras", {});
 
   // Keep the v1 keys so existing libraries stay readable. Write shrinking values first and
   // roll back related keys together on quota failures. A failed topic save must never prune papers.
@@ -129,6 +141,7 @@ export class Store {
     const runIds = new Set(this.runs.map((r) => r.id));
     for (const [uid, r] of Object.entries(this.recs)) if (!runIds.has(r.runId)) delete this.recs[uid];
     for (const uid of Object.keys(this.papers)) if (!this.recs[uid] && !this.marks[uid]) delete this.papers[uid];
+    for (const uid of Object.keys(this.extras)) if (!this.papers[uid]) delete this.extras[uid];
   }
 
   // ------------------------------------------------------------ topics
@@ -183,7 +196,7 @@ export class Store {
   finishRun(run: RunRow, r: Pick<RunRow, "status" | "nCandidates" | "nNew" | "notes"> & { error?: string }) {
     Object.assign(run, r, { finishedAt: new Date().toISOString(), error: r.error ?? null });
     this.prune();
-    this.save("runs", "recs", "papers");
+    this.save("runs", "recs", "papers", "extras");
   }
 
   lastRun = () => this.runs[this.runs.length - 1] ?? null;
@@ -198,17 +211,112 @@ export class Store {
   }
 
   setMark(p: Paper, patch: Partial<Mark>): Mark {
-    const cur = this.marks[p.uid] ?? { rating: 0, starred: false, updatedAt: "" };
-    const next = { ...cur, ...patch, updatedAt: new Date().toISOString() };
-    if (!next.rating && !next.starred) {
+    const next = this.applyMark(p, patch);
+    this.save("marks", "papers");
+    return next;
+  }
+
+  /** One storage transaction for every paper in a selection, including any read-state changes. */
+  setMarks(papers: Paper[], patchFor: (paper: Paper) => Partial<Mark>, read = false) {
+    for (const p of papers) {
+      if (read && this.recs[p.uid]) this.recs[p.uid].read = true;
+      const patch = patchFor(p);
+      if (Object.keys(patch).length) this.applyMark(p, patch);
+    }
+    if (read) this.save("marks", "papers", "recs");
+    else this.save("marks", "papers");
+  }
+
+  private applyMark(p: Paper, patch: Partial<Mark>): Mark {
+    const cur = this.marks[p.uid] ?? { rating: 0, starred: false, note: "", tags: [], status: "" as ReadStatus, updatedAt: "" };
+    const next = {
+      rating: patch.rating !== undefined ? patch.rating : cur.rating,
+      starred: patch.starred !== undefined ? patch.starred : cur.starred,
+      note: patch.note !== undefined ? sanitizeNote(patch.note) : (cur.note ?? ""),
+      tags: patch.tags !== undefined ? sanitizeTags(patch.tags) : (cur.tags ?? []),
+      status: patch.status !== undefined ? sanitizeStatus(patch.status) : (cur.status ?? ""),
+      updatedAt: new Date().toISOString(),
+    };
+    const empty = !next.rating && !next.starred && !next.note && !next.tags.length && !next.status;
+    if (empty) {
       delete this.marks[p.uid];
       if (!this.recs[p.uid]) delete this.papers[p.uid];
     } else {
       this.marks[p.uid] = next;
       this.papers[p.uid] = p;
     }
-    this.save("marks", "papers");
-    return { rating: next.rating, starred: next.starred };
+    return { rating: next.rating, starred: next.starred, note: next.note, tags: next.tags, status: next.status };
+  }
+
+  saveEnrichment(p: Paper, enrichment: PaperEnrichment) {
+    this.papers[p.uid] = p;
+    this.extras[p.uid] = { ...(this.extras[p.uid] ?? {}), enrichment };
+    this.save("papers", "extras");
+  }
+
+  saveAiSummary(p: Paper, aiSummary: AiSummary) {
+    this.papers[p.uid] = p;
+    this.extras[p.uid] = { ...(this.extras[p.uid] ?? {}), aiSummary };
+    this.save("papers", "extras");
+  }
+
+  allTags(): { tag: string; count: number }[] {
+    const counts = new Map<string, number>();
+    for (const m of Object.values(this.marks)) {
+      for (const tag of m.tags ?? []) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([tag, count]) => ({ tag, count }));
+  }
+
+  exportWorkspace() {
+    const topics = this.topics.map(({ name, query, sources, arxivCats, enabled }) => ({ name, query, sources, arxivCats, enabled }));
+    const library = Object.entries(this.marks)
+      .sort((a, b) => b[1].updatedAt.localeCompare(a[1].updatedAt))
+      .map(([uid, mk]) => ({ paper: this.papers[uid], mk }))
+      .filter((x): x is { paper: Paper; mk: Mark & { updatedAt: string } } => !!x.paper)
+      .map(({ paper, mk }) => ({
+        paper,
+        mark: {
+          rating: mk.rating,
+          starred: mk.starred,
+          note: mk.note ?? "",
+          tags: mk.tags ?? [],
+          status: sanitizeStatus(mk.status),
+        },
+      }));
+    return { format: "PreprintRadar/workspace", version: 2, exportedAt: new Date().toISOString(), topics, library };
+  }
+
+  importWorkspace(additions: TopicInput[], library: WorkspaceLibraryEntry[]) {
+    const now = new Date().toISOString();
+    if (additions.length) {
+      const id = Math.max(0, ...this.topics.map((t) => t.id));
+      this.topics.push(...additions.map((t, i) => ({ ...t, id: id + i + 1, createdAt: now, updatedAt: now })));
+    }
+    let mergedPapers = 0;
+    for (const { paper, mark } of library) {
+      const prev = this.papers[paper.uid];
+      if (!prev || paper.version > prev.version ||
+        (paper.version === prev.version && (!Number.isFinite(Date.parse(prev.updated)) || Date.parse(paper.updated) > Date.parse(prev.updated)))) {
+        this.papers[paper.uid] = paper;
+      }
+      const cur = this.marks[paper.uid];
+      const mergedTags = sanitizeTags([...(cur?.tags ?? []), ...mark.tags]);
+      const mergedNote = cur?.note?.trim()
+        ? (mark.note.trim() && !cur.note.includes(mark.note.trim()) ? `${cur.note}\n\n${mark.note}` : cur.note)
+        : mark.note;
+      this.marks[paper.uid] = {
+        starred: (cur?.starred ?? false) || mark.starred,
+        rating: cur?.rating ? cur.rating : mark.rating,
+        tags: mergedTags,
+        note: mergedNote,
+        status: cur?.status || mark.status,
+        updatedAt: cur?.updatedAt || now,
+      };
+      mergedPapers++;
+    }
+    this.save("topics", "marks", "papers");
+    return { addedTopics: additions.length, mergedPapers };
   }
 
   rated(rating: 1 | -1): Paper[] {

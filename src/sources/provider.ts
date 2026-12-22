@@ -9,6 +9,7 @@ export interface ArxivProvider {
   window(ast: QNode | null, cats: string[], from: Date, to: Date, cap: number): Promise<Paper[]>;
   search(
     ast: QNode,
-    opts: { from?: Date; page: number; size: number; sort: "date" | "relevance"; signal?: AbortSignal },
+    opts: { from?: Date; cats?: string[]; page: number; size: number; sort: "date" | "relevance"; signal?: AbortSignal },
   ): Promise<{ total: number; papers: Paper[] }>;
+  lookup?(id: string, signal?: AbortSignal): Promise<Paper | null>;
 }

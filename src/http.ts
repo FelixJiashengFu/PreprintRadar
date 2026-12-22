@@ -75,6 +75,7 @@ const gates = new Map<string, Gate>([
   ["export.arxiv.org", new Gate(3100)],
   ["api.crossref.org", new Gate(1100)],
   ["api.datacite.org", new Gate(400)],
+  ["api.openalex.org", new Gate(200)],
   ["arxiv.org", new Gate(1000)],
 ]);
 

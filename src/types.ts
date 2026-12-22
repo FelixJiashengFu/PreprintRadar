@@ -26,10 +26,51 @@ export type Source =
   | "sportrxiv"
   | "ecoevorxiv"
   | "agrirxiv"
-  | "paleorxiv";
+  | "paleorxiv"
+  | "techrxiv"
+  | "optica"
+  | "advance"
+  | "verixiv";
 
 /** Sources read from DataCite instead of Crossref (src/sources/repository.ts). */
 export type RepoSource = "kcworks";
+
+export interface AlternateSource {
+  source: Source;
+  uid: string;
+  extId: string;
+  url: string;
+  pdfUrl: string;
+  doi?: string;
+}
+
+export interface PaperEnrichment {
+  fetchedAt: string;
+  citedByCount: number | null;
+  referencedWorksCount: number | null;
+  publishedIn?: {
+    journal: string;
+    doi?: string;
+    url?: string;
+    year?: number;
+  };
+  oaPdfUrl?: string;
+  institutions: string[];
+  concepts: string[];
+  openAlexUrl?: string;
+}
+
+export interface AiSummary {
+  createdAt: string;
+  model: string;
+  zhTitle: string;
+  tldr: string;
+  highlights: string[];
+  limitations: string;
+  suggestedTags: string[];
+}
+
+export type ReadStatus = "" | "reading" | "done";
 
 export interface Paper {
   /** "arxiv:2610.28529" or "chemrxiv:15010774" — version-independent */
@@ -51,6 +92,8 @@ export interface Paper {
   comment?: string;
   journalRef?: string;
   license?: string;
+  /** Same work also discovered on other preprint servers during cross-source folding. */
+  alsoOn?: AlternateSource[];
 }
 
 export interface Topic {

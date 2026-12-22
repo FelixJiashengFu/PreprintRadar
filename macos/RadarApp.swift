@@ -23,7 +23,7 @@ final class RadarApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var quitting = false
     var background = false
     var pendingRoute = ""
-    let routes = ["feed", "search", "topics", "saved", "exports", "settings"]
+    let routes = ["feed", "search", "topics", "saved", "exports", "insights", "settings"]
     var login: Bool { SMAppService.mainApp.status == .enabled }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

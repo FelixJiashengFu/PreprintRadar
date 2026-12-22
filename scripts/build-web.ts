@@ -23,13 +23,14 @@ const bundle = await new Deno.Command(Deno.execPath(), {
 }).output();
 if (!bundle.success) Deno.exit(1);
 
-for (const f of ["library.js", "topic-transfer.js", "style.css", "icon.svg"]) Deno.copyFileSync(join(root, "web", f), join(site, f));
-// Version the import URLs as well as the entry point so a cached helper cannot break an upgrade.
-const ui = Deno.readTextFileSync(join(root, "web", "app.js")).replace(
-  /from "(\.\/(?:library|topic-transfer)\.js)"/g,
-  `from "$1?v=${VERSION}"`,
-);
-Deno.writeTextFileSync(join(site, "app.js"), ui);
+for (const f of ["style.css", "icon.svg"]) Deno.copyFileSync(join(root, "web", f), join(site, f));
+// Keep every import (including drawer → library) on the same release.
+for (const { name, isFile } of Deno.readDirSync(join(root, "web"))) {
+  if (!isFile || !/^[a-z][a-z-]*\.js$/.test(name)) continue;
+  const source = Deno.readTextFileSync(join(root, "web", name));
+  const versioned = source.replace(/from "(\.\/[a-z-]+\.js)"/g, `from "$1?v=${VERSION}"`);
+  Deno.writeTextFileSync(join(site, name), versioned);
+}
 Deno.copyFileSync(join(root, "assets", "icon.png"), join(site, "assets", "icon.png"));
 Deno.copyFileSync(join(root, "docs", "search.png"), join(site, "og.png"));
 
@@ -74,9 +75,10 @@ const seo = `<article class="page seo">
       <p>${esc(description)}</p>
       <h2>覆盖的预印本平台</h2><ul>${sourcesList}</ul>
       <h2>功能</h2><ul>
-        <li>实时搜索：布尔语法（短语、前缀 *、排除 -、标题 / 作者限定），按时间和相关度排序</li>
-        <li>兴趣主题与定时推荐：设定关键词与 arXiv 分类，每隔 N 小时或每天定时推荐，越用越懂你</li>
-        <li>一键导出：合并成带目录和书签的 PDF、逐篇打包、摘要清单、BibTeX 与 RIS 引用、CSV 表格和 Markdown 阅读清单</li>
+        <li>实时搜索：布尔语法（短语、前缀 *、排除 -、标题 / 作者 / 分类限定）、DOI 和 arXiv 编号直达、跨来源去重</li>
+        <li>兴趣主题与定时推荐：设定关键词与 arXiv 分类，按小时或每日推荐，通过洞察查看近 21 天趋势、热词与偏好</li>
+        <li>一键导出：合并成带目录和书签的 PDF、逐篇打包、摘要清单、BibTeX / RIS / CSL-JSON、CSV 表格、Markdown 阅读清单与 Obsidian 笔记卡片</li>
+        <li>阅读和整理：个人笔记、标签、阅读进度、发表与被引查询、可选 AI 速读、文献库备份和每日简报</li>
       </ul>
       <p><a href="${DOWNLOAD_URL}">下载 Mac 或 Windows 桌面版</a> · <a href="${REPO_URL}">GitHub 源代码</a></p>
       <noscript><p>这个网页需要启用 JavaScript。</p></noscript>

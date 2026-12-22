@@ -126,6 +126,25 @@ export const arxivApi: ArxivProvider = {
     return q || cats.length ? arxivWindow(q, cats, from, to, cap) : Promise.resolve([]);
   },
   search(ast, o) {
-    return searchArxiv({ query: toArxiv(ast), from: o.from, start: o.page * o.size, max: o.size, sort: o.sort, signal: o.signal });
+    return searchArxiv({
+      query: toArxiv(ast),
+      cats: o.cats,
+      from: o.from,
+      start: o.page * o.size,
+      max: o.size,
+      sort: o.sort,
+      signal: o.signal,
+    });
+  },
+  async lookup(id, signal) {
+    const params = new URLSearchParams({ id_list: id.replace(/^arxiv:/i, "") });
+    const xml = await fetchText(`${API}?${params}`, { accept: "application/atom+xml", timeoutMs: 25_000, signal });
+    if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) throw new Error("arXiv 返回了不支持的 XML 声明");
+    const entries: X[] = parser.parse(xml)?.feed?.entry ?? [];
+    for (const e of entries) {
+      const p = toPaper(e);
+      if (p) return p;
+    }
+    return null;
   },
 };

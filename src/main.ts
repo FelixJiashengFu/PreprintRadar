@@ -6,6 +6,7 @@
  *   --port=N --no-tray --no-window  for development and tests
  */
 import { macHost, macSession, startMacHost } from "./macos.ts";
+import process from "node:process";
 import { copyFileSync } from "node:fs";
 import { join } from "node:path";
 import { APP_ID, APP_NAME, ASSET_DIR, DATA_DIR, DEFAULT_PORT, DEFAULT_SETTINGS, VERSION } from "./config.ts";
@@ -30,7 +31,16 @@ const INSTANCE = join(DATA_DIR, "instance.json");
 
 async function runningInstance(): Promise<number | null> {
   try {
-    const { port } = JSON.parse(Deno.readTextFileSync(INSTANCE));
+    const { port, pid } = JSON.parse(Deno.readTextFileSync(INSTANCE));
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    if (Deno.build.os === "darwin" && Number.isInteger(pid) && pid > 0) {
+      // A stale instance file must not mistake a different library on this port for our own.
+      try {
+        process.kill(pid, 0);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ESRCH") return null;
+      }
+    }
     const r = await fetch(`http://127.0.0.1:${port}/api/ping`, { signal: AbortSignal.timeout(1500) });
     return (await r.json()).app === APP_ID ? port : null;
   } catch {
@@ -96,7 +106,8 @@ async function main() {
   // Launch Services handles reopen. Never attach a native window to an unrelated process.
   const lock = macHost ? Deno.openSync(join(DATA_DIR, "mac.lock"), { create: true, write: true }) : null;
   if (lock && !lock.tryLockSync(true)) throw new Error("已有预印本雷达正在使用这个资料库");
-  const existing = macHost ? null : await runningInstance();
+  const existing = await runningInstance();
+  if (macHost && existing) throw new Error("另一个版本正在使用这个资料库，请先退出原来的后台服务");
   if (existing) {
     if (!flags.has("--background") && !flags.has("--no-window")) {
       await fetch(`http://127.0.0.1:${existing}/api/window`, { method: "POST", headers: { "X-Radar": "1" } }).catch(() => {});
@@ -114,17 +125,33 @@ async function main() {
 
   let shutdown = () => {};
   const { server, port } = listen({ iconPng: icons.png, quit: () => shutdown() });
+  let closing = false;
   shutdown = () => {
+    if (closing) return;
+    closing = true;
     log("quit");
     stopTray();
-    if (lock) lock.close();
     try {
-      if (!macHost) Deno.removeSync(INSTANCE);
+      const current = JSON.parse(Deno.readTextFileSync(INSTANCE));
+      if (current.pid === Deno.pid) Deno.removeSync(INSTANCE);
     } catch { /* gone */ }
-    server.shutdown().finally(() => Deno.exit(0));
+    server.shutdown().finally(() => {
+      db.closeDb();
+      lock?.close();
+      Deno.exit(0);
+    });
     setTimeout(() => Deno.exit(0), 1500);
   };
-  if (!macHost) Deno.writeTextFileSync(INSTANCE, JSON.stringify({ port, pid: Deno.pid, version: VERSION }));
+  Deno.writeTextFileSync(INSTANCE, JSON.stringify({ port, pid: Deno.pid, version: VERSION }));
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    if (Deno.build.os === "windows" && signal === "SIGTERM") continue;
+    try {
+      Deno.addSignalListener(signal, shutdown);
+    } catch (e) {
+      // GUI-only Windows builds can start without a console for SIGINT.
+      log("signal listener unavailable", signal, e);
+    }
+  }
   log(`${APP_NAME} ${VERSION} on http://127.0.0.1:${port}/ (data: ${DATA_DIR})`);
 
   onRunFinished((s) => afterRun(s, port, icons.png));

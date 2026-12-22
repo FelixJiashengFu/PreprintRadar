@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
+import { BrowserTickets } from "../src/macos.ts";
 import { DATA_DIR, HOME } from "../src/config.ts";
 
 const mac = Deno.build.os === "darwin";
+
+Deno.test("Browser handoff tickets expire, are scoped to one app and can be exchanged only once", () => {
+  const a = new BrowserTickets();
+  const t = a.issue(1000);
+  assert.equal(new BrowserTickets().take(t, 1001), false);
+  assert.equal(a.take(t, 1002), true);
+  assert.equal(a.take(t, 1003), false);
+  assert.equal(a.take(a.issue(1000), 61001), false);
+});
 
 Deno.test("macOS uses the user's Application Support directory", { ignore: !mac }, () => {
   assert.equal(
@@ -44,6 +54,12 @@ Deno.test("Mac host: authenticated startup, native requests, EOF shutdown and pe
         assert(session.length >= 32);
         const url = "http://127.0.0.1:" + port + "/api/";
         const headers = { "X-Radar": "1", "X-Radar-Session": session };
+        const descriptor = JSON.parse(Deno.readTextFileSync(join(dir, "instance.json")));
+        assert.equal(descriptor.pid, child.pid);
+        assert.equal(descriptor.port, port);
+        assert(!JSON.stringify(descriptor).includes(session));
+        const ping = await (await fetch(url + "ping")).json();
+        assert.deepEqual(ping, { app: "PreprintRadar", version: descriptor.version });
         const denied = await fetch(url + "state");
         assert.equal(denied.status, 403);
         await denied.text();
@@ -60,11 +76,13 @@ Deno.test("Mac host: authenticated startup, native requests, EOF shutdown and pe
         await writer.write(new TextEncoder().encode(reply));
         assert.equal((await (await pending).json()).path, dir);
       } finally {
-        await writer.close();
+        if (restart) child.kill("SIGTERM");
+        else await writer.close();
         const status = await child.status;
         clearTimeout(timer);
         await reader.cancel();
         assert(status.success);
+        assert.throws(() => Deno.statSync(join(dir, "instance.json")), Deno.errors.NotFound);
       }
     }
   } finally {

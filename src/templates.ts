@@ -57,11 +57,20 @@ footer { margin-top: 7mm; padding-top: 2.5mm; border-top: .2mm solid #cbbc9f; co
 .lead .total b { font-size: 20pt; }
 .scope { color: #8b7f6d; font-size: 9pt; margin-bottom: 4mm; }
 .tag { color: #6c6051; font-size: 8.6pt; }
+.dist-bar { display: flex; height: 2.2mm; border-radius: 1mm; overflow: hidden; margin: 2mm 0 3.5mm; gap: .6mm; }
+.dist-bar span { display: block; height: 100%; min-width: 2mm; }
+.brief-filters { display: flex; flex-wrap: wrap; gap: 1.6mm; margin: 0 0 4mm; padding: 2mm 0; border-top: .2mm dotted #cbbc9f; border-bottom: .2mm dotted #cbbc9f; }
+.brief-filters button { font: 9pt/1.4 Cambria, "KaiTi", "楷体", serif; background: transparent; border: .25mm solid #cbbc9f; color: #5a4f42; padding: .8mm 2.8mm; border-radius: 1mm; cursor: pointer; }
+.brief-filters button.on { background: #a8322a; border-color: #a8322a; color: #fbf1e2; }
+.user-note { margin-top: 1.6mm; padding: 1.4mm 2.4mm; border-left: .8mm solid #a8322a; background: #faf5ea; color: #463c31; font: 9.2pt/1.55 Cambria, "FangSong", "仿宋", serif; }
+.brief-ai { margin: 0 0 4.5mm; padding: 2.6mm 3.4mm; border: .3mm solid #d8c6a8; border-left: 1.2mm solid #2f5b63; background: #f8f4ec; }
+.brief-ai h3 { margin: 0 0 1.2mm; font: 600 10.5pt/1.3 Cambria, "KaiTi", "楷体", serif; color: #2f5b63; letter-spacing: .08em; }
+.brief-ai p { margin: 0; font-size: 9.6pt; line-height: 1.6; }
 .note { margin-top: 4mm; padding: 2.2mm 0 0; border-top: .2mm dotted #cbbc9f; color: #8b7f6d; font: 9pt/1.6 Cambria, "FangSong", "仿宋", serif; }
 .toolbar { position: fixed; top: 4mm; right: 5mm; display: flex; align-items: center; gap: 3mm; font: 9pt/1 Cambria, "FangSong", "仿宋", serif; color: #8b7f6d; }
 .toolbar button { font: 600 10pt/1 Cambria, "KaiTi", "楷体", serif; letter-spacing: .08em; color: #fbf1e2; background: #a8322a; border: 0; border-radius: 1mm; padding: 1.8mm 3.5mm; cursor: pointer; }
 .toolbar button:hover { background: #8e2820; }
-@media print { .toolbar { display: none; } }
+@media print { .toolbar, .brief-filters { display: none; } .user-note, .brief-ai { background: transparent; } }
 @media screen { body { padding: 14mm 16mm 20mm; max-width: 230mm; margin: 0 auto; } }
 @media screen and (max-width: 600px) {
   body { padding: 1rem; }
@@ -152,6 +161,8 @@ export interface BriefItem {
   matched?: string[];
   /** names of the topics this paper matched */
   topics: string[];
+  note?: string;
+  tags?: string[];
 }
 
 export interface BriefInput {
@@ -164,6 +175,8 @@ export interface BriefInput {
   items: BriefItem[];
   /** Source counts for the entire window, including items outside the display limit. */
   distribution?: string;
+  /** Optional AI thematic overview for the brief header. */
+  aiOverview?: string;
 }
 
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
@@ -203,6 +216,27 @@ export function briefHtml(input: BriefInput): string {
   const n = input.items.length;
   const dist = escapeHtml(input.distribution ?? sourceSummary(input.items.map((it) => it.paper)));
 
+  // Visual source proportion bar
+  const srcCounts = new Map<string, number>();
+  for (const it of input.items) srcCounts.set(it.paper.source, (srcCounts.get(it.paper.source) ?? 0) + 1);
+  const bar = srcCounts.size > 1
+    ? `<div class="dist-bar" aria-hidden="true">${
+      [...srcCounts.entries()].sort((a, b) => b[1] - a[1]).map(([id, cnt]) => {
+        const info = SOURCES.find((s) => s.id === id);
+        return `<span style="flex:${cnt};background:${info?.color ?? "#a8322a"}" title="${escapeHtml(sourceName(id))} ${cnt}"></span>`;
+      }).join("")
+    }</div>`
+    : "";
+
+  const allTopics = [...new Set(input.items.flatMap((it) => it.topics))];
+  const filterBar = allTopics.length > 1
+    ? `<div class="brief-filters"><button type="button" class="on" data-ft="">全部 (${n})</button>${
+      allTopics.map((t) =>
+        `<button type="button" data-ft="${escapeHtml(t)}">${escapeHtml(t)} (${input.items.filter((it) => it.topics.includes(t)).length})</button>`
+      ).join("")
+    }</div>`
+    : "";
+
   const rows = input.items.map((it, i) => {
     const p = it.paper;
     const line = [
@@ -211,31 +245,44 @@ export function briefHtml(input: BriefInput): string {
       `<a href="${escapeHtml(externalUrl(p.url))}">${escapeHtml(idText(p))}</a>`,
       it.score !== undefined ? `<span class="pg">相关度 ${Math.round(it.score)}</span>` : "",
     ].join("");
-    return `<div class="entry"><div class="n">${i + 1}</div><div>` +
+    const dataTopics = escapeHtml(it.topics.join("||"));
+    return `<div class="entry" data-topics="${dataTopics}"><div class="n">${i + 1}</div><div>` +
       `<div class="t"><a href="${escapeHtml(externalUrl(p.url))}">${texToHtml(p.title)}</a></div>` +
       `<div class="au">${escapeHtml(authorsText(p, 8))}</div>` +
       `<div class="line">${line}</div>` +
       (it.matched?.length ? `<div class="line kw">命中：${escapeHtml(it.matched.join("、"))}</div>` : "") +
       (it.topics.length ? `<div class="line tag">主题：${escapeHtml(it.topics.join("、"))}</div>` : "") +
+      (it.tags?.length ? `<div class="line tag">标签：${escapeHtml(it.tags.join(" · "))}</div>` : "") +
+      (it.note?.trim() ? `<div class="user-note">笔记：${escapeHtml(it.note.trim())}</div>` : "") +
       `<div class="abs">${excerpt(p.abstract)}</div></div></div>`;
   }).join("");
+
+  const aiBox = input.aiOverview?.trim()
+    ? `<section class="brief-ai"><h3>本期研究脉络总览</h3><p>${escapeHtml(input.aiOverview.trim())}</p></section>`
+    : "";
 
   const head = `<div class="brand">${LOGO}<span>${APP_NAME}</span></div>` +
     `<h1>每日简报</h1><div class="meta">${escapeHtml(input.dateLabel)}</div>` +
     `<div class="lead"><span class="total"><b>${input.total}</b> 篇新推荐</span>` +
     (dist ? `<span>${dist}</span>` : "") + `</div>` +
+    bar +
     `<div class="scope">收录 ${escapeHtml(input.sinceLabel)} 之后的新推荐${
       n < input.total ? `，这里列出相关度最高的 ${n} 篇` : "，按相关度排序"
-    }</div>`;
+    }</div>` +
+    aiBox +
+    filterBar;
 
   const empty = `<div class="note">这段时间没有新的推荐。调整「兴趣主题」，或者等下一次自动推荐。</div>`;
   const more = n && n < input.total
     ? `<div class="note">另有 ${input.total - n} 篇未列出，可在「推荐」页查看，或勾选后导出 PDF。</div>`
     : "";
-  const toolbar = `<div class="toolbar"><span>Ctrl+P 或</span><button onclick="print()">打印 / 另存为 PDF</button></div>`;
+  const toolbar = `<div class="toolbar"><span>Ctrl+P / ⌘+P 或</span><button onclick="print()">打印 / 另存为 PDF</button></div>`;
+  const filterScript = filterBar
+    ? `<script>document.querySelectorAll('.brief-filters button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.brief-filters button').forEach(x=>x.classList.remove('on'));b.classList.add('on');const t=b.dataset.ft;document.querySelectorAll('.entry').forEach(e=>{const list=(e.dataset.topics||'').split('||');e.style.display=!t||list.includes(t)?'':'none';});});</script>`
+    : "";
   return shell(
     `每日简报 ${input.dateLabel}`,
-    toolbar + head + (rows || empty) + more + footer(" · 用浏览器打开后可打印成 PDF"),
+    toolbar + head + (rows || empty) + more + footer(" · 用浏览器打开后可打印成 PDF") + filterScript,
     "brief",
   );
 }

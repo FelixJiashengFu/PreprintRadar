@@ -7,6 +7,7 @@ extension RadarApp: WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandlerWi
         config.userContentController.addUserScript(WKUserScript(source: service.bootstrap,
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "saveRadarFile")
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "copyRadarText")
         web = WKWebView(frame: window.contentView!.bounds, configuration: config)
         web.navigationDelegate = self
         web.uiDelegate = self
@@ -62,8 +63,15 @@ extension RadarApp: WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandlerWi
                                replyHandler: @escaping (Any?, String?) -> Void) {
         guard message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.host == "127.0.0.1",
               message.frameInfo.securityOrigin.port == service.base?.port,
-              let fields = message.body as? [String: String], let name = fields["name"], let body = fields["text"],
-              name == (name as NSString).lastPathComponent,
+              let fields = message.body as? [String: String], let body = fields["text"]
+        else { replyHandler(nil, "无效的本地请求"); return }
+        if message.name == "copyRadarText" {
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            replyHandler(pasteboard.setString(body, forType: .string), nil)
+            return
+        }
+        guard let name = fields["name"], name == (name as NSString).lastPathComponent,
               ["bib", "ris", "csv", "md", "json"].contains((name as NSString).pathExtension)
         else { replyHandler(nil, "无法保存文件"); return }
         let panel = NSSavePanel()

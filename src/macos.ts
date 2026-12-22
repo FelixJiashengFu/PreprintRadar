@@ -3,6 +3,29 @@ export const macHost = Deno.build.os === "darwin" && Deno.args.includes("--mac-h
 export const macSession = macHost ? crypto.randomUUID() : undefined;
 export let loginEnabled = macHost && Deno.args.includes("--login-enabled");
 
+/** Only a short-lived, single-use ticket travels in the URL fragment, never the app credential. */
+export class BrowserTickets {
+  private readonly tickets = new Map<string, number>();
+
+  issue(now = Date.now()): string {
+    for (const [key, expires] of this.tickets) if (expires <= now) this.tickets.delete(key);
+    const key = crypto.randomUUID();
+    this.tickets.set(key, now + 60_000);
+    return key;
+  }
+
+  take(key: string, now = Date.now()): boolean {
+    const expires = this.tickets.get(key);
+    this.tickets.delete(key);
+    return expires !== undefined && expires > now;
+  }
+}
+
+export const browserTickets = new BrowserTickets();
+export function consumeBrowserTicket(ticket: string): string | null {
+  return macSession && browserTickets.take(ticket) ? macSession : null;
+}
+
 type Result = boolean | string | null;
 const pending = new Map<number, (result: Result) => void>();
 let seq = 0;

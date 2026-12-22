@@ -6,6 +6,7 @@
   <title>预印本雷达</title>
   <link rel="icon" href="assets/icon.png">
   <link rel="stylesheet" href="style.css">
+  <script>try{const t=localStorage.getItem("radar.theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;if(localStorage.getItem("radar.density")==="compact")document.documentElement.classList.add("compact");}catch{}</script>
 </head>
 <body>
   <div class="app">
@@ -23,6 +24,8 @@
   <div id="jobs" class="jobs"></div>
   <div id="toasts" class="toasts" role="status"></div>
   <div id="modal" class="modal" hidden></div>
+  <div id="drawer" class="drawer-backdrop" hidden></div>
+  <div id="cmdk" class="cmdk-backdrop" hidden></div>
   <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -58,6 +58,10 @@ export const SOURCES: SourceInfo[] = [
   { id: "kcworks", name: "Knowledge Commons", field: "人文学科：文学、历史、哲学、语言、艺术、宗教（MLA 的开放仓库）", group: "humanities", perDay: 50, pdf: "browser", default: false, color: "#8a4a2a", dark: "#dc9a78" },
   { id: "mediarxiv", name: "MediArXiv", field: "传媒、传播与电影研究", group: "humanities", perDay: 1.2, pdf: "browser", default: false, color: "#6b3a4a", dark: "#c98fa2" },
   { id: "engrxiv", name: "engrXiv", field: "工程", group: "science", perDay: 4, pdf: "browser", default: false, color: "#85612a", dark: "#d6b071" },
+  { id: "techrxiv", name: "TechRxiv", field: "电子工程、计算机、AI、通信与机器人（IEEE）", group: "science", perDay: 15, pdf: "browser", default: false, color: "#1d5b8c", dark: "#79b4e3" },
+  { id: "optica", name: "Optica Open", field: "光学、光子学、激光与量子光学（Optica）", group: "science", perDay: 6.5, pdf: "direct", default: false, color: "#7a3b69", dark: "#d193c0" },
+  { id: "verixiv", name: "VeriXiv", field: "生命科学、全球健康与农业（盖茨基金会核验预印本）", group: "life", perDay: 1.3, pdf: "browser", default: false, color: "#2d6b5e", dark: "#7ec4b5" },
+  { id: "advance", name: "Sage Advance", field: "人文社科、公共政策与法学（Sage）", group: "social", perDay: 2, pdf: "browser", default: false, color: "#6b4f3a", dark: "#c9a68b" },
 ];
 
 export const SOURCE_IDS: Source[] = SOURCES.map((s) => s.id);

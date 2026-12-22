@@ -5,16 +5,38 @@
  * DataCite and the other servers through Crossref (both allow cross-origin requests), and keeps the
  * visitor's topics, recommendations and stars in localStorage.
  */
-import { exportIds, planImport, searchParams, topicInput } from "../inputs.ts";
-import { type Extra, paperDto } from "../dto.ts";
-import { errMsg, gatherCandidates, pickFair, runStatus, previewTopic, searchAll, useArxivProvider } from "../engine.ts";
+import { AI_PRESETS, aiConfigForRequest, publicSettings, isAiReady, naturalQueryToBoolean, summarizePaper, synthesizeBatch, testAiConfig } from "../ai.ts";
+import { enrichPaper } from "../enrich.ts";
+import {
+  exportIds,
+  planImport,
+  planWorkspaceImport,
+  sanitizeNote,
+  sanitizeStatus,
+  sanitizeTags,
+  searchParams,
+  topicInput,
+} from "../inputs.ts";
+import { type Extra, type Mark, paperDto } from "../dto.ts";
+import {
+  errMsg,
+  gatherCandidates,
+  lookupByIdentifier,
+  pickFair,
+  previewTopic,
+  runStatus,
+  searchAll,
+  useArxivProvider,
+} from "../engine.ts";
+import { computeInsights } from "../insights.ts";
 import { APP_ID, DOWNLOAD_URL, REPO_URL, VERSION, WEB_URL } from "../meta.ts";
 import { describe, parseQuery, QueryError } from "../query.ts";
-import { Profile } from "../rank.ts";
+import { extractKeyTerms, Profile, scorePaper, similarPapers } from "../rank.ts";
 import { computeNextRun } from "../schedule.ts";
 import { arxivViaDatacite } from "../sources/datacite.ts";
 import { SOURCE_GROUPS, SOURCES } from "../sources/registry.ts";
-import { plainTitle } from "../text.ts";
+import { briefDateLabel, briefHtml, type BriefItem, sourceSummary } from "../templates.ts";
+import { plainTitle, stampLocal } from "../text.ts";
 import type { ExportMode, Paper, Topic } from "../types.ts";
 import { getWebJob, startWebExport, webJobs } from "./export.ts";
 import { type RunRow, sanitizeWebSettings, StorageError, store } from "./store.ts";
@@ -44,7 +66,7 @@ function dtos(items: ({ paper: Paper } & Extra)[]) {
   return items.map(({ paper, ...extra }) => {
     const prev = seen.get(paper.uid);
     if (!prev || newer(paper, prev)) seen.set(paper.uid, paper);
-    return paperDto(paper, extra, store.marks[paper.uid], store.recs[paper.uid], false);
+    return paperDto(paper, extra, store.marks[paper.uid], store.recs[paper.uid], false, store.extras[paper.uid]);
   });
 }
 
@@ -168,7 +190,7 @@ function state() {
     sourceGroups: SOURCE_GROUPS,
     links: { repo: REPO_URL, web: WEB_URL, download: DOWNLOAD_URL },
     compiled: false,
-    settings: store.settings,
+    settings: publicSettings(store.settings),
     autostart: false,
     nextRunAt,
     running: running !== null,
@@ -178,6 +200,9 @@ function state() {
     jobs: webJobs(),
     browsers: {},
     notificationPermission: "Notification" in globalThis ? Notification.permission : "unsupported",
+    aiReady: isAiReady(store.settings),
+    aiPresets: AI_PRESETS,
+    tags: store.allTags(),
   };
 }
 
@@ -268,11 +293,130 @@ async function handle(path: string, opts: { method?: string; body?: unknown }): 
       const params = searchParams(q);
       const r = await searchAll(params, buildProfile());
       return {
-        papers: dtos(r.results.map((x) => ({ paper: x.paper, score: x.score, matched: x.matched }))),
+        papers: dtos(r.results.map((x) => ({ paper: x.paper, score: x.score, matched: x.matched, breakdown: x.breakdown }))),
         hasMore: r.hasMore,
         interpreted: r.interpreted,
         notes: r.notes,
         diagnostics: r.diagnostics,
+      };
+    }
+    if (m === "POST" && p === "/api/lookup") {
+      const paper = await lookupByIdentifier(String(b.query ?? ""));
+      if (!paper) throw new HttpError(404, "未在预印本库中找到这篇文献，请核对 DOI 或 arXiv 编号");
+      seen.set(paper.uid, paper);
+      return { paper: dtos([{ paper }])[0] };
+    }
+    if (m === "GET" && p === "/api/insights") {
+      const allPapers = new Map<string, Paper>(Object.entries(store.papers));
+      return computeInsights({
+        papers: [...allPapers.values()],
+        recs: new Map(Object.entries(store.recs)),
+        marks: new Map(Object.entries(store.marks)),
+        topics: store.topics,
+        profile: buildProfile(),
+      });
+    }
+    if (m === "GET" && p === "/api/paper") {
+      const uid = q.get("uid") ?? "";
+      const paper = paperOf(uid);
+      if (!paper) throw new HttpError(404, "文章不存在");
+      const poolMap = new Map<string, Paper>(Object.entries(store.papers));
+      for (const [k, v] of seen) if (!poolMap.has(k)) poolMap.set(k, v);
+      const pool = [...poolMap.values()];
+      const rec = store.recs[uid];
+      let breakdown = undefined;
+      if (rec) {
+        const topic = rec.topicIds.map((id) => store.topics.find((t) => t.id === id)).find((t): t is Topic => !!t);
+        try {
+          const ast = topic ? parseQuery(topic.query) : null;
+          breakdown = scorePaper(paper, ast, buildProfile()).breakdown;
+        } catch { /* ignore */ }
+      }
+      const sim = similarPapers(paper, pool, 6);
+      const keyTerms = extractKeyTerms(paper, pool, 5);
+      return {
+        paper: dtos([{ paper, breakdown }])[0],
+        similar: sim.map((x) => ({ paper: dtos([{ paper: x.paper }])[0], similarity: x.similarity })),
+        keyTerms,
+        suggestedQuery: keyTerms.slice(0, 4).join(" "),
+      };
+    }
+    if (m === "POST" && p === "/api/paper/enrich") {
+      const uid = String(b.uid ?? "");
+      const paper = paperOf(uid);
+      if (!paper) throw new HttpError(404, "文章不存在");
+      const existing = store.extras[uid]?.enrichment;
+      if (existing && !b.force) return { enrichment: existing, cached: true };
+      const enrichment = await enrichPaper(paper);
+      store.saveEnrichment(paper, enrichment);
+      return { enrichment, cached: false };
+    }
+    if (m === "POST" && p === "/api/ai/test") {
+      return await testAiConfig(aiConfigForRequest(b, store.settings));
+    }
+    if (m === "POST" && p === "/api/ai/summarize") {
+      const uid = String(b.uid ?? "");
+      const paper = paperOf(uid);
+      if (!paper) throw new HttpError(404, "文章不存在");
+      const existing = store.extras[uid]?.aiSummary;
+      if (existing && !b.force) return { summary: existing, cached: true };
+      const summary = await summarizePaper(paper, store.settings);
+      store.saveAiSummary(paper, summary);
+      return { summary, cached: false };
+    }
+    if (m === "POST" && p === "/api/ai/query") {
+      return await naturalQueryToBoolean(String(b.prompt ?? ""), store.settings);
+    }
+    if (m === "POST" && p === "/api/ai/batch") {
+      const uids = Array.isArray(b.uids) ? [...new Set(b.uids.map(String))].slice(0, 25) : [];
+      const papers = uids.map(paperOf).filter((x): x is Paper => !!x);
+      return await synthesizeBatch(papers, store.settings);
+    }
+    if (m === "GET" && p === "/api/backup") return store.exportWorkspace();
+    if (m === "POST" && p === "/api/backup/import") {
+      const plan = planWorkspaceImport(b, store.topics);
+      const r = store.importWorkspace(plan.additions, plan.library);
+      tick();
+      return { addedTopics: r.addedTopics, skippedTopics: plan.skipped, mergedPapers: r.mergedPapers };
+    }
+    if (m === "POST" && p === "/api/brief") {
+      const days = Math.min(30, Math.max(1, Number(b.days) || 7));
+      const unreadOnly = b.unreadOnly === true;
+      const now = new Date();
+      const since = new Date(now.getTime() - days * 86_400_000);
+      const names = new Map(store.topics.map((t) => [t.id, t.name]));
+      const entries = Object.entries(store.recs)
+        .filter(([, r]) => (!unreadOnly || !r.read) && Date.parse(r.createdAt) >= since.getTime())
+        .map(([uid, r]) => ({ uid, r, paper: store.papers[uid] }))
+        .filter((x): x is { uid: string; r: (typeof store.recs)[string]; paper: Paper } => !!x.paper)
+        .sort((a, b2) => b2.r.score - a.r.score);
+      if (!entries.length) return { ok: true, n: 0, skipped: true, message: `最近 ${days} 天没有符合条件的推荐，未生成简报` };
+      const items: BriefItem[] = entries.slice(0, 30).map(({ uid, r, paper }) => {
+        const mk = store.marks[uid];
+        return {
+          paper,
+          score: r.score,
+          matched: r.matched,
+          topics: r.topicIds.map((id) => names.get(id) ?? "").filter(Boolean),
+          note: mk?.note || undefined,
+          tags: mk?.tags?.length ? mk.tags : undefined,
+        };
+      });
+      const html = briefHtml({
+        dateLabel: briefDateLabel(now),
+        sinceLabel: stampLocal(since),
+        total: entries.length,
+        distribution: sourceSummary(entries.map((e) => e.paper)),
+        items,
+      });
+      const url = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+      return {
+        ok: true,
+        n: entries.length,
+        skipped: false,
+        url,
+        filename: `简报 ${stampLocal(now)}.html`,
+        message: `网页版简报已就绪：共 ${entries.length} 篇`,
       };
     }
     if (m === "GET" && p === "/api/feed") {
@@ -296,10 +440,32 @@ async function handle(path: string, opts: { method?: string; body?: unknown }): 
         store.recs[paper.uid].read = true;
         store.save("recs");
       }
-      const patch: { rating?: number; starred?: boolean } = {};
+      const patch: Partial<Mark> = {};
       if (typeof b.rating === "number") patch.rating = Math.max(-1, Math.min(1, Math.round(b.rating)));
       if (typeof b.starred === "boolean") patch.starred = b.starred;
-      return { ok: true, mark: Object.keys(patch).length ? store.setMark(paper, patch) : null };
+      if (typeof b.note === "string") patch.note = sanitizeNote(b.note);
+      if (Array.isArray(b.tags)) patch.tags = sanitizeTags(b.tags);
+      if (typeof b.status === "string") patch.status = sanitizeStatus(b.status);
+      return { ok: true, mark: Object.keys(patch).length ? store.setMark(paper, patch) : null, tags: store.allTags() };
+    }
+    if (m === "POST" && p === "/api/mark/batch") {
+      const uids = Array.isArray(b.uids) ? [...new Set(b.uids.map(String))] : [];
+      const papers = uids.map(paperOf).filter((x): x is Paper => !!x);
+      if (!papers.length) throw new HttpError(400, "请先选择文章");
+      const addTags = sanitizeTags(b.addTags);
+      const removeSet = new Set(sanitizeTags(b.removeTags).map((t) => t.toLowerCase()));
+      store.setMarks(papers, (paper) => {
+        const cur = store.marks[paper.uid];
+        const patch: Partial<Mark> = {};
+        if (typeof b.starred === "boolean") patch.starred = b.starred;
+        if (typeof b.status === "string") patch.status = sanitizeStatus(b.status);
+        if (addTags.length || removeSet.size) {
+          const kept = (cur?.tags ?? []).filter((t) => !removeSet.has(t.toLowerCase()));
+          patch.tags = sanitizeTags([...kept, ...addTags]);
+        }
+        return patch;
+      }, b.read === true);
+      return { ok: true, updated: papers.length, tags: store.allTags() };
     }
     if (m === "POST" && p === "/api/feed/read") {
       if (b.runId !== undefined && (!Number.isSafeInteger(b.runId) || Number(b.runId) <= 0)) {
@@ -310,9 +476,11 @@ async function handle(path: string, opts: { method?: string; body?: unknown }): 
       return { ok: true };
     }
     if (m === "GET" && p === "/api/saved") {
-      const uids = Object.entries(store.marks).filter(([, mk]) => mk.starred)
-        .sort((x, y) => y[1].updatedAt.localeCompare(x[1].updatedAt)).map(([uid]) => uid);
-      return { papers: dtos(uids.map(paperOf).filter((x): x is Paper => !!x).map((paper) => ({ paper }))) };
+      const uids = Object.entries(store.marks)
+        .filter(([, mk]) => mk.starred || !!mk.rating || !!mk.note?.trim() || !!(mk.tags?.length) || !!mk.status)
+        .sort((x, y) => y[1].updatedAt.localeCompare(x[1].updatedAt))
+        .map(([uid]) => uid);
+      return { papers: dtos(uids.map(paperOf).filter((x): x is Paper => !!x).map((paper) => ({ paper }))), tags: store.allTags() };
     }
     if (m === "POST" && p === "/api/export") {
       const papers = exportIds(b.uids, uid => !!paperOf(uid)).map(uid => paperOf(uid)!);

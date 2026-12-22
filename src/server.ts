@@ -1,13 +1,27 @@
 import { extname, isAbsolute, join, normalize, relative } from "node:path";
+import { AI_PRESETS, aiConfigForRequest, publicSettings, isAiReady, naturalQueryToBoolean, summarizePaper, synthesizeBatch, testAiConfig } from "./ai.ts";
 import { APP_ID, APP_NAME, ASSET_DIR, DATA_DIR, sanitizeSettings, VERSION, WEB_DIR } from "./config.ts";
 import * as db from "./db.ts";
-import { exportIds, planImport, searchParams, topicInput } from "./inputs.ts";
+import { enrichPaper } from "./enrich.ts";
+import { lookupByIdentifier } from "./engine.ts";
+import { computeInsights } from "./insights.ts";
+import {
+  exportIds,
+  planImport,
+  planWorkspaceImport,
+  sanitizeNote,
+  sanitizeStatus,
+  sanitizeTags,
+  searchParams,
+  topicInput,
+} from "./inputs.ts";
 import { type Extra, paperDto } from "./dto.ts";
 import { briefInfo, generateBrief } from "./brief.ts";
 import { cachedPdf, getJob, type Job, MODE_LABEL, recentJobs, skipWait, startExport, storePdf } from "./exporter.ts";
 import { log, LOG_PATH } from "./log.ts";
 import { describe, parseQuery, QueryError, toArxiv } from "./query.ts";
-import { errMsg, isRunning, previewTopic, runRecommendation } from "./recommend.ts";
+import { extractKeyTerms, scorePaper, similarPapers } from "./rank.ts";
+import { buildProfile, errMsg, isRunning, previewTopic, runRecommendation } from "./recommend.ts";
 import { getNextRunAt, requestRunSoon, tick } from "./scheduler.ts";
 import { search } from "./search.ts";
 import {
@@ -15,6 +29,7 @@ import {
   findBrowser,
   isCompiled,
   openAppWindow,
+  openBrowserWindow,
   openPath,
   openUrl,
   pickFolder,
@@ -22,6 +37,7 @@ import {
   setAutostart,
   showToast,
 } from "./system.ts";
+import { consumeBrowserTicket, macHost } from "./macos.ts";
 import { DOWNLOAD_URL, REPO_URL, WEB_URL } from "./meta.ts";
 import { SOURCE_GROUPS, SOURCES } from "./sources/registry.ts";
 import { takeBalloons } from "./tray.ts";
@@ -62,8 +78,9 @@ function paperDtos(items: ({ paper: Paper } & Extra)[]) {
   const uids = items.map((i) => i.paper.uid);
   const marks = db.getMarks(uids);
   const recs = db.recInfo(uids);
+  const extras = db.getPaperExtras(uids);
   return items.map(({ paper, ...extra }) =>
-    paperDto(paper, extra, marks.get(paper.uid), recs.get(paper.uid), !!cachedPdf(paper))
+    paperDto(paper, extra, marks.get(paper.uid), recs.get(paper.uid), !!cachedPdf(paper), extras.get(paper.uid))
   );
 }
 
@@ -117,15 +134,16 @@ function appState() {
   return {
     app: APP_ID,
     version: VERSION,
-    web: false,
     platform: Deno.build.os,
+    nativeMac: macHost,
+    web: false,
     sources: SOURCES,
     sourceGroups: SOURCE_GROUPS,
     links: { repo: REPO_URL, web: WEB_URL, download: DOWNLOAD_URL },
     dataDir: DATA_DIR,
     logPath: LOG_PATH,
     compiled: isCompiled(),
-    settings: { ...s, autostart: autostartEnabled() },
+    settings: { ...publicSettings(s), autostart: autostartEnabled() },
     autostart: autostartEnabled(),
     nextRunAt: getNextRunAt(),
     running: isRunning(),
@@ -135,6 +153,9 @@ function appState() {
     jobs: recentJobs().map(jobDto),
     brief: briefInfo(),
     browsers: { edge: !!findBrowser("edge"), chrome: !!findBrowser("chrome") },
+    aiReady: isAiReady(s),
+    aiPresets: AI_PRESETS,
+    tags: db.allTags(),
   };
 }
 
@@ -189,6 +210,22 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
   const q = url.searchParams;
 
   if (m === "GET" && path === "/api/ping") return json({ app: APP_ID, version: VERSION });
+  if (m === "POST" && path === "/api/browser-session") {
+    if (!macHost || !ctx.session) return fail("forbidden", 403);
+    const body = await readJson(req);
+    const session = typeof body.ticket === "string" && consumeBrowserTicket(body.ticket);
+    return session ? json({ session }) : fail("forbidden", 403);
+  }
+  if (m === "POST" && path === "/api/browser-window") {
+    if (!macHost || !ctx.session) return fail("forbidden", 403);
+    const { browser, route = "feed" } = await readJson(req);
+    if (browser !== "edge" && browser !== "chrome" && browser !== "default") return fail("请选择有效的浏览器");
+    if (typeof route !== "string" || !["feed", "search", "insights", "topics", "saved", "exports", "settings"].includes(route)) {
+      return fail("请选择有效的页面");
+    }
+    await openBrowserWindow(ctx.port, browser, route);
+    return json({ ok: true });
+  }
   if (m === "GET" && path === "/api/state") return json(appState());
 
   if (m === "PUT" && path === "/api/settings") {
@@ -257,16 +294,105 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
     }
   }
 
-  // search
+  // search & direct identifier lookup
   if (m === "GET" && path === "/api/search") {
     const r = await search(searchParams(q));
     return json({
-      papers: paperDtos(r.results.map((x) => ({ paper: x.paper, score: x.score, matched: x.matched }))),
+      papers: paperDtos(r.results.map((x) => ({ paper: x.paper, score: x.score, matched: x.matched, breakdown: x.breakdown }))),
       hasMore: r.hasMore,
       interpreted: r.interpreted,
       notes: r.notes,
       diagnostics: r.diagnostics,
     });
+  }
+  if (m === "POST" && path === "/api/lookup") {
+    const b = await readJson(req);
+    const p = await lookupByIdentifier(String(b.query ?? ""));
+    if (!p) return fail("未在预印本库中找到这篇文献，请核对 DOI 或 arXiv 编号", 404);
+    db.upsertPaper(p);
+    return json({ paper: paperDtos([{ paper: p }])[0] });
+  }
+
+  // insights & paper detail / enrichment
+  if (m === "GET" && path === "/api/insights") {
+    return json(computeInsights({
+      papers: db.allPapers(),
+      recs: db.allRecs(),
+      marks: db.allMarks(),
+      topics: db.listTopics(),
+      profile: buildProfile(),
+    }));
+  }
+  if (m === "GET" && path === "/api/paper") {
+    const uid = q.get("uid") ?? "";
+    const p = db.getPaper(uid);
+    if (!p) return fail("文章不存在", 404);
+    const pool = db.recentPapers(800);
+    const rec = db.recInfo([uid]).get(uid);
+    let breakdown = undefined;
+    if (rec) {
+      const topic = rec.topicIds.map((id) => db.getTopic(id)).find((t): t is Topic => !!t);
+      try {
+        const ast = topic ? parseQuery(topic.query) : null;
+        breakdown = scorePaper(p, ast, buildProfile()).breakdown;
+      } catch { /* ignore */ }
+    }
+    const sim = similarPapers(p, pool, 6);
+    const keyTerms = extractKeyTerms(p, pool, 5);
+    const suggestedQuery = keyTerms.slice(0, 4).join(" ");
+    return json({
+      paper: paperDtos([{ paper: p, breakdown }])[0],
+      similar: sim.map((x) => ({ paper: paperDtos([{ paper: x.paper }])[0], similarity: x.similarity })),
+      keyTerms,
+      suggestedQuery,
+    });
+  }
+  if (m === "POST" && path === "/api/paper/enrich") {
+    const b = await readJson(req);
+    const uid = String(b.uid ?? "");
+    const p = db.getPaper(uid);
+    if (!p) return fail("文章不存在", 404);
+    const existing = db.getPaperExtras([uid]).get(uid)?.enrichment;
+    if (existing && !b.force) return json({ enrichment: existing, cached: true });
+    const enrichment = await enrichPaper(p);
+    db.saveEnrichment(uid, enrichment);
+    return json({ enrichment, cached: false });
+  }
+
+  // optional BYOK AI assistant
+  if (m === "POST" && path === "/api/ai/test") {
+    const b = await readJson(req);
+    return json(await testAiConfig(aiConfigForRequest(b, db.getSettings())));
+  }
+  if (m === "POST" && path === "/api/ai/summarize") {
+    const b = await readJson(req);
+    const uid = String(b.uid ?? "");
+    const p = db.getPaper(uid);
+    if (!p) return fail("文章不存在", 404);
+    const existing = db.getPaperExtras([uid]).get(uid)?.aiSummary;
+    if (existing && !b.force) return json({ summary: existing, cached: true });
+    const summary = await summarizePaper(p, db.getSettings());
+    db.saveAiSummary(uid, summary);
+    return json({ summary, cached: false });
+  }
+  if (m === "POST" && path === "/api/ai/query") {
+    const b = await readJson(req);
+    return json(await naturalQueryToBoolean(String(b.prompt ?? ""), db.getSettings()));
+  }
+  if (m === "POST" && path === "/api/ai/batch") {
+    const b = await readJson(req);
+    const uids = Array.isArray(b.uids) ? [...new Set(b.uids.map(String))].slice(0, 25) : [];
+    const papers = db.getPapers(uids);
+    return json(await synthesizeBatch(papers, db.getSettings()));
+  }
+
+  // portable workspace backup & restore
+  if (m === "GET" && path === "/api/backup") return json(db.exportWorkspace());
+  if (m === "POST" && path === "/api/backup/import") {
+    const plan = planWorkspaceImport(await readJson(req), db.listTopics());
+    const r = db.importWorkspace(plan.additions, plan.library);
+    tick();
+    return json({ addedTopics: r.addedTopics, skippedTopics: plan.skipped, mergedPapers: r.mergedPapers });
   }
 
   // recommendations
@@ -301,11 +427,36 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
     const uid = String(b.uid ?? "");
     if (!db.getPaper(uid)) return fail("文章不存在", 404);
     if (b.read === true) db.markRead([uid]);
-    const patch: { rating?: number; starred?: boolean } = {};
+    const patch: Partial<db.Mark> = {};
     if (typeof b.rating === "number") patch.rating = Math.max(-1, Math.min(1, Math.round(b.rating)));
     if (typeof b.starred === "boolean") patch.starred = b.starred;
+    if (typeof b.note === "string") patch.note = sanitizeNote(b.note);
+    if (Array.isArray(b.tags)) patch.tags = sanitizeTags(b.tags);
+    if (typeof b.status === "string") patch.status = sanitizeStatus(b.status);
     const mark = Object.keys(patch).length ? db.setMark(uid, patch) : null;
-    return json({ ok: true, mark });
+    return json({ ok: true, mark, tags: db.allTags() });
+  }
+  if (m === "POST" && path === "/api/mark/batch") {
+    const b = await readJson(req);
+    const uids = Array.isArray(b.uids) ? [...new Set(b.uids.map(String))].filter((u) => !!db.getPaper(u)) : [];
+    if (!uids.length) return fail("请先选择文章");
+    const addTags = sanitizeTags(b.addTags);
+    const removeSet = new Set(sanitizeTags(b.removeTags).map((t) => t.toLowerCase()));
+    db.transaction(() => {
+      if (b.read === true) db.markRead(uids);
+      for (const uid of uids) {
+        const cur = db.getMarks([uid]).get(uid) ?? { rating: 0, starred: false, note: "", tags: [], status: "" as const };
+        const patch: Partial<db.Mark> = {};
+        if (typeof b.starred === "boolean") patch.starred = b.starred;
+        if (typeof b.status === "string") patch.status = sanitizeStatus(b.status);
+        if (addTags.length || removeSet.size) {
+          const kept = (cur.tags ?? []).filter((t) => !removeSet.has(t.toLowerCase()));
+          patch.tags = sanitizeTags([...kept, ...addTags]);
+        }
+        if (Object.keys(patch).length) db.setMark(uid, patch);
+      }
+    });
+    return json({ ok: true, updated: uids.length, tags: db.allTags() });
   }
   if (m === "POST" && path === "/api/feed/read") {
     const b = await readJson(req);
@@ -314,7 +465,10 @@ async function api(req: Request, url: URL, ctx: ServerCtx): Promise<Response> {
     return json({ ok: true, unread: db.unreadCount() });
   }
   if (m === "GET" && path === "/api/saved") {
-    return json({ papers: paperDtos(db.getPapers(db.starredUids()).map((paper) => ({ paper }))) });
+    return json({
+      papers: paperDtos(db.getPapers(db.libraryUids()).map((paper) => ({ paper }))),
+      tags: db.allTags(),
+    });
   }
 
   // export
@@ -422,14 +576,17 @@ export function makeHandler(ctx: ServerCtx) {
     const url = new URL(req.url);
     // DNS-rebinding and CSRF guards: only our own origin, and a custom header on writes
     if (!hosts.has(req.headers.get("host") ?? "")) return new Response("forbidden", { status: 403 });
-    if (ctx.session && url.pathname.startsWith("/api/") && req.headers.get("x-radar-session") !== ctx.session) {
-      return fail("forbidden", 403);
-    }
     if (req.method !== "GET" && req.method !== "HEAD") {
       const origin = req.headers.get("origin");
       if (req.headers.get("x-radar") !== "1" || (origin && !hosts.has(origin.replace(/^https?:\/\//, "")))) {
         return fail("forbidden", 403);
       }
+    }
+    // Exchanging a one-use ticket still requires all host, origin and write checks.
+    const publicRoute = (req.method === "GET" && url.pathname === "/api/ping") ||
+      (req.method === "POST" && url.pathname === "/api/browser-session");
+    if (ctx.session && !publicRoute && url.pathname.startsWith("/api/") && req.headers.get("x-radar-session") !== ctx.session) {
+      return fail("forbidden", 403);
     }
     try {
       return url.pathname.startsWith("/api/") ? await api(req, url, ctx) : await serveStatic(url.pathname);

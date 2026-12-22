@@ -90,6 +90,28 @@ export class Profile {
       dislike: this.#dislike ? cosine(v, this.#dislike) : 0,
     };
   }
+
+  /** Top weighted terms from 👍 and 👎 centroids so the UI can explain what the profile learned. */
+  explain(limit = 16): { positive: { term: string; weight: number }[]; negative: { term: string; weight: number }[] } {
+    const top = (v: Vec | null) =>
+      v
+        ? [...v.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, limit)
+          .map(([term, weight]) => ({ term, weight: Math.round(weight * 1000) / 1000 }))
+        : [];
+    return { positive: top(this.#like), negative: top(this.#dislike) };
+  }
+}
+
+export interface ScoreBreakdown {
+  keyword: number;
+  recency: number;
+  similarity: number | null;
+  titleHits: number;
+  abstractHits: number;
+  authorHits: number;
+  categoryHits: number;
 }
 
 export interface Scored {
@@ -97,28 +119,79 @@ export interface Scored {
   matched: string[];
   /** like − 0.6·dislike cosine, when the user has rated papers */
   sim: number | null;
+  breakdown: ScoreBreakdown;
 }
 
 export function scorePaper(p: Paper, ast: QNode | null, profile: Profile | null, nowMs = Date.now()): Scored {
   const doc = makeDoc(p);
   const terms = collectTerms(ast);
   let raw = 0;
+  let titleHits = 0;
+  let abstractHits = 0;
+  let authorHits = 0;
+  let categoryHits = 0;
   const matched: string[] = [];
   for (const t of terms) {
     const h = termHits(t, doc);
-    if (h.title + h.abstract + h.authors > 0) matched.push(t.text + (t.prefix ? "*" : ""));
-    raw += 3 * Math.min(h.title, 2) + Math.min(h.abstract, 3) + 2 * Math.min(h.authors, 1);
+    titleHits += h.title;
+    abstractHits += h.abstract;
+    authorHits += h.authors;
+    categoryHits += h.categories;
+    if (h.title + h.abstract + h.authors + h.categories > 0) matched.push(t.text + (t.prefix ? "*" : ""));
+    raw += 3 * Math.min(h.title, 2) + Math.min(h.abstract, 3) + 2 * Math.min(h.authors, 1) + 2 * Math.min(h.categories, 1);
   }
   // a category-only topic has no keywords; give it a neutral keyword score
   const kw = terms.length ? 1 - Math.exp(-raw / 5) : 0.5;
   const ageDays = Math.max(0, (nowMs - Date.parse(p.updated || p.published)) / 86_400_000);
   const recency = Number.isFinite(ageDays) ? Math.exp(-ageDays / 7) : 0.5;
   let sim: number | null = null;
+  let simNorm: number | null = null;
   let s = 0.82 * kw + 0.18 * recency;
   if (profile?.active) {
     const { like, dislike } = profile.similarity(p);
     sim = like - 0.6 * dislike;
-    s = 0.6 * kw + 0.12 * recency + 0.28 * Math.min(1, Math.max(0, sim / 0.3));
+    simNorm = Math.min(1, Math.max(0, sim / 0.3));
+    s = 0.6 * kw + 0.12 * recency + 0.28 * simNorm;
   }
-  return { score: Math.round(100 * s), matched, sim };
+  return {
+    score: Math.round(100 * s),
+    matched,
+    sim,
+    breakdown: {
+      keyword: Math.round(100 * kw),
+      recency: Math.round(100 * recency),
+      similarity: simNorm !== null ? Math.round(100 * simNorm) : null,
+      titleHits,
+      abstractHits,
+      authorHits,
+      categoryHits,
+    },
+  };
+}
+
+/** Extract the highest-signal keywords from one paper for "Find similar" search queries. */
+export function extractKeyTerms(p: { title: string; abstract: string }, corpus: Paper[] = [], limit = 6): string[] {
+  const titleTokens = new Set(tokens({ title: p.title, abstract: "" }));
+  const prof = new Profile([], [], corpus.length ? corpus : [{ ...p } as Paper]);
+  const v = prof.vector(p);
+  return [...v.entries()]
+    .map(([term, weight]) => ({ term, weight: weight * (titleTokens.has(term) ? 1.45 : 1) }))
+    .sort((a, b) => b.weight - a.weight)
+    .slice(0, limit)
+    .map((x) => x.term);
+}
+
+/** Rank papers in a local pool by TF-IDF cosine similarity to a target paper. */
+export function similarPapers(target: Paper, pool: Paper[], limit = 6): { paper: Paper; similarity: number }[] {
+  const others = pool.filter((p) => p.uid !== target.uid);
+  if (!others.length) return [];
+  const prof = new Profile([], [], [target, ...others]);
+  const tv = prof.vector(target);
+  if (!tv.size) return [];
+  return others
+    .map((paper) => ({ paper, similarity: cosine(tv, prof.vector(paper)) }))
+    .filter((x) => x.similarity >= 0.08)
+    .sort((a, b) => b.similarity - a.similarity)
+    .slice(0, limit)
+    .map((x) => ({ paper: x.paper, similarity: Math.round(x.similarity * 100) }));
 }

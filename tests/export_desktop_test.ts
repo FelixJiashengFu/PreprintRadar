@@ -5,10 +5,11 @@ import type { Paper } from "../src/types.ts";
 // Isolate settings, cached PDFs, logs and the fallback renderer from the user's installation.
 Deno.test("desktop: concurrent jobs, skipped briefs and full-window counts", async () => {
   const dir = Deno.makeTempDirSync();
-  const keys = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "PREPRINT_RADAR_HOME"];
+  const keys = ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "PREPRINT_RADAR_HOME", "PREPRINT_RADAR_NO_BROWSER"];
   const previous = keys.map((key) => Deno.env.get(key));
   try {
     for (const key of keys) Deno.env.set(key, dir);
+    Deno.env.set("PREPRINT_RADAR_NO_BROWSER", "1");
     const { DATA_DIR } = await import("../src/config.ts");
     assert.equal(DATA_DIR, dir);
     const db = await import("../src/db.ts");

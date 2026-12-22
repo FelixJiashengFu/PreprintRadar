@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { citationText, filterSaved, latestRevision, mergeSearch, publicLink } from "../web/library.js";
+import { citationText, exportText, filterSaved, latestRevision, mergeSearch, publicLink } from "../web/library.js";
 
 const paper = {
   uid: "arxiv:1234.56789",
@@ -126,4 +126,31 @@ Deno.test("Markdown reading lists use safe links and escape content without inve
   assert.ok(md.includes("Title \\[A\\] &lt;b&gt;") && md.includes("CO₂ uptake"));
   assert.ok(md.includes("https://example.org/p%28a%29") && md.includes(paper.doi));
   assert(!md.includes("javascript:") && !md.includes("undefined"));
+});
+
+Deno.test("Knowledge-base filters combine note, tag, plain abstract, feedback and PDF presence", () => {
+  const annotated = {
+    ...paper, starred: false, rating: 1, hasPdf: true, note: "机理跟踪", tags: ["电催化"], status: "reading",
+    abstract: "CO$_{2}$ uptake", abstractPlain: "CO2 uptake", title: "A new result",
+  };
+  const criteria = { scope: "reading", query: "CO2 机理", tag: "电催化", rating: "1", pdf: "yes" };
+  assert.deepEqual(filterSaved([annotated, other], criteria), [annotated]);
+  assert.deepEqual(filterSaved([annotated], { ...criteria, rating: "-1" }), []);
+  assert.deepEqual(filterSaved([annotated], { ...criteria, pdf: "no" }), []);
+  const rated = { ...paper, starred: false, rating: -1 };
+  assert.deepEqual(filterSaved([rated], { scope: "library", rating: "-1" }), [rated]);
+});
+
+Deno.test("Personal exports preserve notes while public reading sheets omit them", () => {
+  const a = { ...paper, title: "  =2+2", tags: ["电催化"], note: "@private", abstract: "α test" };
+  const newer = { ...a, version: 2, title: "+newer" };
+  const rich = exportText([a, newer], "csv", sourceName);
+  assert.ok(rich.startsWith("\ufeffTitle,Authors,Source"));
+  assert.ok(rich.includes("电催化") && rich.includes("'@private") && rich.includes("'+newer"));
+  assert.ok(!rich.includes("=2+2"));
+  assert.ok(!citationText([a], "csv", sourceName).includes("@private"));
+  const sheet = citationText([a], "md", sourceName);
+  assert.ok(sheet.includes("- [ ] 已读") && !sheet.includes("@private"));
+  const card = exportText([a], "md", sourceName);
+  assert.ok(card.startsWith("---\ntitle:") && card.includes("## Notes\n\n@private"));
 });

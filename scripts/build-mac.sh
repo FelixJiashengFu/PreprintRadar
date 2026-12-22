@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ "$(uname -s)-$(uname -m)" == Darwin-arm64 ]] || { echo "Requires macOS arm64" >&2; exit 1; }
 export COPYFILE_DISABLE=1
-stage=$(mktemp -d)
+stage=$(mktemp -d "${TMPDIR:-/tmp}/PreprintRadar.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 version=$(sed -n 's/^export const VERSION = "\(.*\)";/\1/p' src/meta.ts)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]

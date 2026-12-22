@@ -1,5 +1,6 @@
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { aiConfigForRequest } from "./ai.ts";
 import { APP_ID } from "./meta.ts";
 import { MIN_INTERVAL_MINUTES, type ScheduleSettings } from "./schedule.ts";
 import type { ExportMode } from "./types.ts";
@@ -9,11 +10,15 @@ export { intervalMs, MIN_INTERVAL_MINUTES } from "./schedule.ts";
 export const DEFAULT_PORT = 8765;
 
 export const HOME = Deno.env.get("USERPROFILE") ?? Deno.env.get("HOME") ?? ".";
-const LOCAL_APPDATA = Deno.build.os === "darwin" ? join(HOME, "Library", "Application Support") :
-  Deno.env.get("LOCALAPPDATA") ?? join(HOME, "AppData", "Local");
+export const IS_MAC = Deno.build.os === "darwin";
+const DEFAULT_DATA_PARENT = IS_MAC
+  ? join(HOME, "Library", "Application Support")
+  : Deno.build.os === "windows"
+  ? (Deno.env.get("LOCALAPPDATA") ?? join(HOME, "AppData", "Local"))
+  : (Deno.env.get("XDG_DATA_HOME") ?? join(HOME, ".local", "share"));
 /** --data=<dir> or PREPRINT_RADAR_HOME keeps data elsewhere (development, tests, a portable install). */
 export const DATA_DIR = Deno.args.find((a) => a.startsWith("--data="))?.slice(7) ||
-  Deno.env.get("PREPRINT_RADAR_HOME") || join(LOCAL_APPDATA, APP_ID);
+  Deno.env.get("PREPRINT_RADAR_HOME") || join(DEFAULT_DATA_PARENT, APP_ID);
 export const DB_PATH = join(DATA_DIR, "radar.db");
 export const PDF_CACHE = join(DATA_DIR, "pdfs");
 export const TMP_DIR = join(DATA_DIR, "tmp");
@@ -42,6 +47,10 @@ export interface Settings extends ScheduleSettings {
   notify: boolean;
   autostart: boolean;
   uiBrowser: "edge" | "chrome" | "default";
+  aiEnabled: boolean;
+  aiBaseUrl: string;
+  aiApiKey: string;
+  aiModel: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -61,7 +70,11 @@ export const DEFAULT_SETTINGS: Settings = {
   openBrowserForBlocked: true,
   notify: true,
   autostart: false,
-  uiBrowser: "edge",
+  uiBrowser: IS_MAC ? "chrome" : "edge",
+  aiEnabled: false,
+  aiBaseUrl: "http://127.0.0.1:11434/v1",
+  aiApiKey: "",
+  aiModel: "qwen2.5:7b",
 };
 
 /** Merge untrusted input (from the UI or the database) onto `base`, keeping only valid values. */
@@ -106,6 +119,7 @@ export function sanitizeSettings(input: Record<string, unknown>, base: Settings 
   bool("notify");
   bool("autostart");
   oneOf("uiBrowser", ["edge", "chrome", "default"]);
+  Object.assign(s, aiConfigForRequest(input, base));
   if (s.intervalUnit === "minutes" && s.intervalValue < MIN_INTERVAL_MINUTES) s.intervalValue = MIN_INTERVAL_MINUTES;
   return s;
 }

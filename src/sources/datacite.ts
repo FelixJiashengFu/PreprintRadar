@@ -37,6 +37,8 @@ function termToEs(t: TermNode): string {
       return `descriptions.description:${v}`;
     case "au":
       return `creators.name:${v}`;
+    case "cat":
+      return `subjects.subject:${v}`;
     default:
       return `(titles.title:${v} OR descriptions.description:${v})`;
   }
@@ -155,9 +157,18 @@ export const arxivViaDatacite: ArxivProvider = {
     return out;
   },
   async search(ast, o) {
-    const q = buildQuery(ast, [], o.from);
+    const q = buildQuery(ast, o.cats ?? [], o.from);
     if (!q) return { total: 0, papers: [] };
     const r = await query(q, o.page, o.size, o.sort, o.signal);
-    return { total: r.total, papers: r.papers.filter((p) => within(p.published, o.from)) };
+    const cats = o.cats ?? [];
+    return {
+      total: r.total,
+      papers: r.papers.filter((p) => within(p.published, o.from) && (!cats.length || p.categories.some((c) => cats.includes(c)))),
+    };
+  },
+  async lookup(id, signal) {
+    const clean = id.replace(/^arxiv:/i, "");
+    const j: X = await fetchJson(`${API}/10.48550/arXiv.${encodeURIComponent(clean)}`, { timeoutMs: 20_000, signal });
+    return j?.data ? dataciteToPaper(j.data) : null;
   },
 };

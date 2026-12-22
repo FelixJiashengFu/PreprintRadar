@@ -35,6 +35,10 @@ jobs:
       - if: runner.os == 'Windows'
         run: deno task build
       - if: runner.os == 'Windows'
+        run: deno run -A scripts/smoke-desktop.ts dist/PreprintRadar.exe
+      - if: runner.os == 'Linux'
+        run: deno run -A scripts/smoke-desktop.ts
+      - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: windows-x64

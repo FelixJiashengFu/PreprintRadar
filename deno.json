@@ -7,6 +7,7 @@
     "icon": "deno run -A scripts/make-icon.ts",
     "web": "deno run -A scripts/build-web.ts",
     "mac": "bash scripts/build-mac.sh",
+    "build:mac": "deno run -A scripts/build-macos-app.ts",
     "mac:test": "bash scripts/build-mac.sh --test",
     "build": "deno compile -A --no-terminal --icon assets/icon.ico --include web --include assets --output dist/PreprintRadar.exe src/main.ts"
   },
