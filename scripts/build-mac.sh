@@ -40,7 +40,10 @@ codesign --verify --deep --strict --verbose=2 "$app"
 
 if [[ "${1:-}" == --test ]]; then
   RADAR_TEST_BINARY="$bin/radar-service" deno test -A tests/macos_test.ts
-  PREPRINT_RADAR_HOME="$stage/Smoke" "$bin/PreprintRadar"
+  export PREPRINT_RADAR_HOME="$stage/Smoke"
+  deno run -A tests/seed_mac.ts
+  "$bin/PreprintRadar" | tee "$stage/test.log"
+  grep -q "Mac smoke passed" "$stage/test.log"
   exit 0
 fi
 

@@ -23,7 +23,13 @@ const bundle = await new Deno.Command(Deno.execPath(), {
 }).output();
 if (!bundle.success) Deno.exit(1);
 
-for (const f of ["app.js", "library.js", "topic-transfer.js", "style.css", "icon.svg"]) Deno.copyFileSync(join(root, "web", f), join(site, f));
+for (const f of ["library.js", "topic-transfer.js", "style.css", "icon.svg"]) Deno.copyFileSync(join(root, "web", f), join(site, f));
+// Version the import URLs as well as the entry point so a cached helper cannot break an upgrade.
+const ui = Deno.readTextFileSync(join(root, "web", "app.js")).replace(
+  /from "(\.\/(?:library|topic-transfer)\.js)"/g,
+  `from "$1?v=${VERSION}"`,
+);
+Deno.writeTextFileSync(join(site, "app.js"), ui);
 Deno.copyFileSync(join(root, "assets", "icon.png"), join(site, "assets", "icon.png"));
 Deno.copyFileSync(join(root, "docs", "search.png"), join(site, "og.png"));
 

@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 12
     permissions:
@@ -34,6 +34,24 @@ jobs:
       - run: deno task check
       - if: runner.os == 'Windows'
         run: deno task build
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: dist/PreprintRadar.exe
+          if-no-files-found: error
+          retention-days: 7
+      - if: runner.os == 'macOS'
+        run: deno task mac:test
+      - if: runner.os == 'macOS'
+        run: deno task mac
+      - if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-arm64
+          path: dist/PreprintRadar-macOS-arm64.dmg
+          if-no-files-found: error
+          retention-days: 7
 
   build:
     needs: check
